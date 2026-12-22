@@ -1,4 +1,5 @@
 apikey.txt
-canvaspanda.db
+*.db
+*.db-journal
 __pycache__/
 .env

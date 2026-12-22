@@ -1,4 +1,4 @@
-"""End-to-end sync tests against a fake Canvas server.
+"""End-to-end sync and parse tests against a fake Canvas server.
 
     python -m unittest discover tests
 """
@@ -18,6 +18,7 @@ import pymupdf
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import api
 import db
+import parse
 import sync
 import tools
 
@@ -103,19 +104,23 @@ class SyncTest(unittest.TestCase):
         self.blobs = {"/files/50/download": pdf("Linked worksheet"),
                       "/files/51/download": pdf("Problems 1-20")}
         self.client = api.CanvasClient(self.base, "tok")
-        self.conn = db.connect(":memory:")
+        self.conn = db.connect_sync(":memory:")
         self.addCleanup(self.conn.close)
+        self.parsed = db.connect_parsed(":memory:")
+        self.addCleanup(self.parsed.close)
         patcher = mock.patch("api.time.sleep")
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
 
     def sync(self):
         self.hits.clear()
-        return sync.run_sync(self.conn, self.client, 60)
+        log = sync.run_sync(self.conn, self.client, 60)
+        self.parse_log = parse.run_parse(self.conn, self.parsed)
+        return log
 
     def row(self, item_id):
         table = db.TABLES[item_id.split("_")[0]]
-        return self.conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
+        return self.parsed.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
 
     def test_first_sync_then_no_op(self):
         log = self.sync()
@@ -124,20 +129,24 @@ class SyncTest(unittest.TestCase):
                          {"assignment_10", "assignment_12", "announcement_10"})
         self.assertEqual(self.row("assignment_10")["body_text"],
                          "Write it.\nwsdoc (https://docs.example.com/d)")
-        self.assertEqual(db.get_attachments(self.conn, "assignment_10")[50]["extracted_text"],
+        self.assertEqual(db.get_attachments(self.parsed, "assignment_10")[50]["extracted_text"],
                          "Linked worksheet")
-        files = db.get_attachments(self.conn, "announcement_10")
+        files = db.get_attachments(self.parsed, "announcement_10")
         self.assertEqual((files[51]["extracted_text"], files[52]["status"]),
                          ("Problems 1-20", "unsupported"))
 
+        self.assertEqual(sorted(self.parse_log["parsed"]), ["hw.pdf", "worksheet.pdf"])
+        self.assertEqual(db.resolve_course(self.parsed, "apush"), 1)
+
         log = self.sync()
+        self.assertEqual((self.parse_log["parsed"], self.parse_log["already_parsed_count"]), ([], 2))
         self.assertEqual((log["added"], log["updated"], log["removed"], log["unchanged_count"]),
                          ([], [], [], 3))
         self.assertFalse([h for h in self.hits if h.endswith("/download")])
 
     def test_edits_keep_flags(self):
         self.sync()
-        db.update_flags(self.conn, "assignment_10", {"tags": ["big"], "notes": "ask"})
+        db.update_flags(self.parsed, "assignment_10", {"tags": ["big"], "notes": "ask"})
         self.essay.update(description="<p>New</p>", updated_at=ago(0))
         self.news["message"] = "<p>Changed</p>"
         log = self.sync()
@@ -148,13 +157,13 @@ class SyncTest(unittest.TestCase):
 
     def test_submission_sets_done_once(self):
         self.sync()
-        db.update_flags(self.conn, "assignment_10", {"tags": ["big"]})
+        db.update_flags(self.parsed, "assignment_10", {"tags": ["big"]})
         self.essay["submission"] = {"workflow_state": "submitted", "submitted_at": ago(0)}
         self.assertEqual(self.sync()["updated"][0]["changes"], ["submission"])
         flags = json.loads(self.row("assignment_10")["bot_flags"])
         self.assertEqual((flags["done"], flags["tags"]), (True, ["big"]))
 
-        db.update_flags(self.conn, "assignment_10", {"done": False})
+        db.update_flags(self.parsed, "assignment_10", {"done": False})
         self.essay["submission"].update(workflow_state="graded", score=9)
         self.sync()
         self.assertFalse(json.loads(self.row("assignment_10")["bot_flags"])["done"])
@@ -163,27 +172,30 @@ class SyncTest(unittest.TestCase):
         self.sync()
         # Re-uploaded but identical: downloaded, not re-parsed, not reported.
         self.linked["updated_at"] = ago(1)
-        with mock.patch("sync.parse_pdf") as parse:
+        with mock.patch("parse.parse_pdf") as parse_pdf:
             self.assertEqual(self.sync()["updated"], [])
-            parse.assert_not_called()
+            parse_pdf.assert_not_called()
         self.assertIn("/files/50/download", self.hits)
         # Really different, and scanned.
         self.linked["updated_at"] = ago(0)
         self.blobs["/files/50/download"] = pdf("")
         self.assertEqual(self.sync()["updated"][0]["changes"], ["attachments"])
-        self.assertEqual(db.get_attachments(self.conn, "assignment_10")[50]["status"], "needs_ocr")
+        self.assertEqual(db.get_attachments(self.parsed, "assignment_10")[50]["status"], "needs_ocr")
+        self.assertEqual(self.parse_log["needs_ocr"], ["worksheet.pdf"])
+        # The replaced file's bytes are gone from sync.db.
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM files").fetchone()[0], 2)
 
     def test_bad_files_do_not_stop_sync(self):
         del self.pages["/api/v1/files/50"]
         self.blobs["/files/51/download"] = b"not a pdf"
         log = self.sync()
         self.assertEqual((len(log["added"]), len(log["errors"])), (3, 1))
-        self.assertEqual(db.get_attachments(self.conn, "announcement_10")[51]["status"], "parse_error")
+        self.assertEqual(db.get_attachments(self.parsed, "announcement_10")[51]["status"], "parse_error")
         self.pages["/api/v1/files/50"] = self.linked  # recovers next time
         self.assertEqual(self.sync()["updated"][0]["changes"], ["attachments"])
         del self.pages["/api/v1/files/50"]  # and later failure keeps the text
         self.assertEqual(self.sync()["updated"], [])
-        self.assertEqual(db.get_attachments(self.conn, "assignment_10")[50]["status"], "parsed")
+        self.assertEqual(db.get_attachments(self.parsed, "assignment_10")[50]["status"], "parsed")
 
     def test_removed_and_restored(self):
         self.sync()

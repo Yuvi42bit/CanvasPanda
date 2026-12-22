@@ -1,7 +1,7 @@
 """Functions that fetch classes, assignments and announcements from live Canvas.
 
 These are used by sync.py. They are not the chat bot's tools: the bot reads the
-saved database instead.
+saved parsed.db instead.
 
 `course` is a Canvas course id, an alias ("bio") or part of a class name.
 `since` is a datetime or ISO date string; None means everything.
@@ -124,7 +124,7 @@ def _course_id(course: int | str, conn: sqlite3.Connection | None) -> int:
         return course
     if conn is not None:
         return db.resolve_course(conn, course)
-    with closing(db.connect()) as own:
+    with closing(db.connect_sync()) as own:
         return db.resolve_course(own, course)
 
 

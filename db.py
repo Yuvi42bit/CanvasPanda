@@ -1,4 +1,8 @@
-"""SQLite schema and queries.
+"""SQLite schemas and queries for the two databases.
+
+sync.db    written by sync.py: what Canvas has, plus the raw PDF files
+parsed.db  written by parse.py: the same tables, plus the text of each PDF and
+           your bot_flags. This is the one the bot reads.
 
 Item ids look like "assignment_123" / "announcement_456" (type + Canvas id), so
 one id identifies an item across both tables.
@@ -7,17 +11,17 @@ one id identifies an item across both tables.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-DEFAULT_PATH = Path(__file__).resolve().parent / "canvaspanda.db"
+SYNC_PATH = Path(__file__).resolve().parent / "sync.db"
+PARSED_PATH = SYNC_PATH.with_name("parsed.db")
 TABLES = {"assignment": "assignments", "announcement": "announcements"}
 DEFAULT_FLAGS = {"done": False, "priority": None, "tags": [], "notes": ""}
-_FLAGS_SQL = json.dumps(DEFAULT_FLAGS)
 
-SCHEMA = f"""
+# Shared by both databases. $FLAGS and $TEXT are columns only parsed.db has.
+_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS courses (
     course_id     INTEGER PRIMARY KEY,
     official_name TEXT NOT NULL,
@@ -48,7 +52,7 @@ CREATE TABLE IF NOT EXISTS assignments (
     score            REAL,
     url              TEXT,
     removed_at       TEXT,
-    bot_flags        TEXT NOT NULL DEFAULT '{_FLAGS_SQL}',
+    $FLAGS
     UNIQUE (course_id, canvas_id)
 );
 CREATE TABLE IF NOT EXISTS announcements (
@@ -63,11 +67,13 @@ CREATE TABLE IF NOT EXISTS announcements (
     updated_at   TEXT,
     url          TEXT,
     removed_at   TEXT,
-    bot_flags    TEXT NOT NULL DEFAULT '{_FLAGS_SQL}',
+    $FLAGS
     UNIQUE (course_id, canvas_id)
 );
--- status: parsed | needs_ocr | parse_error | unsupported (not a PDF)
---         | unavailable (locked or not downloadable; retried every sync)
+-- status in sync.db:   downloaded
+-- status in parsed.db: parsed | needs_ocr | parse_error
+-- status in both:      unsupported (not a PDF)
+--                      unavailable (locked or not downloadable; retried every sync)
 CREATE TABLE IF NOT EXISTS attachments (
     id              INTEGER PRIMARY KEY,
     item_id         TEXT NOT NULL,
@@ -78,7 +84,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     file_updated_at TEXT,
     sha256          TEXT,
     status          TEXT NOT NULL,
-    extracted_text  TEXT NOT NULL DEFAULT '',
+    $TEXT
     UNIQUE (item_id, canvas_file_id)
 );
 CREATE TABLE IF NOT EXISTS sync_state (
@@ -90,22 +96,41 @@ CREATE INDEX IF NOT EXISTS idx_announcements_posted ON announcements(posted_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_file ON attachments(canvas_file_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256);
 """
+SYNC_SCHEMA = _TABLES_SQL.replace("$FLAGS", "").replace("$TEXT", "") + """
+-- PDF contents, stored once however many posts share the file.
+CREATE TABLE IF NOT EXISTS files (
+    sha256  TEXT PRIMARY KEY,
+    content BLOB NOT NULL
+);
+"""
+PARSED_SCHEMA = _TABLES_SQL.replace(
+    "$FLAGS", f"bot_flags TEXT NOT NULL DEFAULT '{json.dumps(DEFAULT_FLAGS)}',"
+).replace("$TEXT", "extracted_text TEXT NOT NULL DEFAULT '',")
 
 
 class CourseLookupError(LookupError):
     """A class name matched no course, or more than one."""
 
 
-def connect(path: str | Path | None = None) -> sqlite3.Connection:
-    """Open the database, creating the schema if needed."""
-    conn = sqlite3.connect(path or os.getenv("CANVASPANDA_DB") or DEFAULT_PATH, timeout=30)
+def connect_sync(path: str | Path = SYNC_PATH) -> sqlite3.Connection:
+    """Open sync.db, creating it if needed."""
+    return _connect(path, SYNC_SCHEMA)
+
+
+def connect_parsed(path: str | Path = PARSED_PATH) -> sqlite3.Connection:
+    """Open parsed.db, creating it if needed."""
+    return _connect(path, PARSED_SCHEMA)
+
+
+def _connect(path: str | Path, schema: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(SCHEMA)
+    conn.executescript(schema)
     return conn
 
 
-def _upsert(conn: sqlite3.Connection, table: str, key: str, row: dict[str, Any]) -> None:
+def upsert(conn: sqlite3.Connection, table: str, key: str, row: dict[str, Any]) -> None:
     """Insert, or update only the given columns. Names come from code, not input."""
     cols = list(row)
     updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
@@ -193,8 +218,8 @@ def get_last_synced(conn: sqlite3.Connection, course_id: int) -> str | None:
 
 
 def set_last_synced(conn: sqlite3.Connection, course_id: int, now: str) -> None:
-    _upsert(conn, "sync_state", "course_id",
-            {"course_id": course_id, "last_synced_at": now})
+    upsert(conn, "sync_state", "course_id",
+           {"course_id": course_id, "last_synced_at": now})
 
 
 # --- items -------------------------------------------------------------------
@@ -207,10 +232,10 @@ def get_course_items(
 
 
 def save_item(conn: sqlite3.Connection, kind: str, row: dict[str, Any]) -> None:
-    """Write Canvas fields. bot_flags belongs to the user and is refused here."""
+    """Write Canvas fields. bot_flags (parsed.db) belongs to the user and is refused here."""
     if "bot_flags" in row:
         raise ValueError("Use update_flags to change bot_flags")
-    _upsert(conn, TABLES[kind], "id", row)
+    upsert(conn, TABLES[kind], "id", row)
 
 
 def mark_removed(conn: sqlite3.Connection, kind: str, item_id: str, now: str) -> None:
@@ -220,14 +245,14 @@ def mark_removed(conn: sqlite3.Connection, kind: str, item_id: str, now: str) ->
 def update_flags(
     conn: sqlite3.Connection, item_id: str, changes: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Set the given flags, keep the rest. Returns all flags, or None if no such item."""
+    """Set the given flags in parsed.db, keep the rest. Returns all flags, or None if no such item."""
     table = TABLES.get(item_id.split("_")[0])
     if table is None:
         return None
     unknown = set(changes) - set(DEFAULT_FLAGS)
     if unknown:
         raise ValueError(f"Unknown flags: {', '.join(sorted(unknown))}")
-    # Done inside one UPDATE so a concurrent sync and chat can't lose a change.
+    # Done inside one UPDATE so a concurrent parse and chat can't lose a change.
     expr, params = "bot_flags", []
     for name, value in changes.items():
         expr = f"json_set({expr}, '$.{name}', json(?))"
@@ -256,10 +281,21 @@ def find_file_version(
     ).fetchone()
 
 
-def find_file_content(conn: sqlite3.Connection, sha256: str) -> sqlite3.Row | None:
+def save_file(conn: sqlite3.Connection, sha256: str, content: bytes) -> None:
+    conn.execute("INSERT OR IGNORE INTO files VALUES (?, ?)", (sha256, content))
+
+
+def get_file(conn: sqlite3.Connection, sha256: str) -> bytes:
     return conn.execute(
-        "SELECT * FROM attachments WHERE sha256 = ? LIMIT 1", (sha256,)
-    ).fetchone()
+        "SELECT content FROM files WHERE sha256 = ?", (sha256,)
+    ).fetchone()[0]
+
+
+def delete_unused_files(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """DELETE FROM files WHERE sha256 NOT IN
+           (SELECT sha256 FROM attachments WHERE sha256 IS NOT NULL)"""
+    )
 
 
 def save_attachments(
@@ -273,5 +309,5 @@ def save_attachments(
         (item_id, *keep),
     )
     for row in rows:
-        _upsert(conn, "attachments", "item_id, canvas_file_id",
-                {**row, "item_id": item_id})
+        upsert(conn, "attachments", "item_id, canvas_file_id",
+               {**row, "item_id": item_id})

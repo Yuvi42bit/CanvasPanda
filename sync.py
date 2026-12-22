@@ -1,4 +1,6 @@
-"""Sync Canvas into canvaspanda.db, processing only what is new or changed.
+"""Sync Canvas into sync.db, downloading only files that are new or changed.
+
+PDFs are stored as they are; parse.py turns them into text.
 
     python sync.py      runs a sync and prints the changelog as JSON
 """
@@ -18,10 +20,8 @@ from typing import Any
 import db
 import tools
 from api import CanvasClient, CanvasError, get_client
-from parse import ParseError, parse_pdf
 
 DEFAULT_LOOKBACK_DAYS = 60
-SUBMITTED_STATES = {"submitted", "graded", "pending_review"}
 FETCHERS = {
     "assignment": tools.get_assignments,
     "announcement": tools.get_announcements,
@@ -50,7 +50,7 @@ def run_sync(
     """
     client = client or get_client()
     if conn is None:
-        with closing(db.connect()) as own:
+        with closing(db.connect_sync()) as own:
             return run_sync(own, client, lookback_days)
     if lookback_days is None:
         lookback_days = int(os.getenv("SYNC_LOOKBACK_DAYS") or DEFAULT_LOOKBACK_DAYS)
@@ -61,6 +61,8 @@ def run_sync(
     }
     for course in sync_courses(conn, client):
         _sync_course(conn, client, course, started, lookback_days, log)
+    with conn:
+        db.delete_unused_files(conn)
     return log
 
 
@@ -167,7 +169,7 @@ def _sync_item(conn: sqlite3.Connection, client: CanvasClient, course: dict[str,
         else:
             row["updated_at"] = old["updated_at"]
 
-    # Network and PDF work happens before the write transaction opens.
+    # Downloads happen before the write transaction opens.
     old_files = db.get_attachments(conn, item["id"])
     files, errors = _sync_files(conn, client, item, old_files)
     log["errors"] += [
@@ -176,15 +178,9 @@ def _sync_item(conn: sqlite3.Connection, client: CanvasClient, course: dict[str,
     if old is not None and _file_versions(old_files.values()) != _file_versions(files):
         changes.append("attachments")
 
-    # Only on the change to submitted, so a done you later undo stays undone.
-    newly_submitted = row.get("submission_state") in SUBMITTED_STATES and (
-        old is None or old["submission_state"] not in SUBMITTED_STATES
-    )
     with conn:
         db.save_item(conn, kind, row)
         db.save_attachments(conn, item["id"], files)
-        if newly_submitted:
-            db.update_flags(conn, item["id"], {"done": True})
 
     if old is None:
         log["added"].append(_entry(course, kind, item))
@@ -222,7 +218,7 @@ def _sync_files(
                 rows.append({
                     "canvas_file_id": file_id, "filename": name, "content_type": None,
                     "size_bytes": None, "file_updated_at": None, "sha256": None,
-                    "status": "unavailable", "extracted_text": "",
+                    "status": "unavailable",
                 })
     return rows, errors
 
@@ -233,7 +229,7 @@ def _load_file(conn: sqlite3.Connection, client: CanvasClient,
     is_pdf = (info["content_type"] == "application/pdf"
               or info["filename"].lower().endswith(".pdf"))
     if not is_pdf:
-        return {**row, "sha256": None, "status": "unsupported", "extracted_text": ""}
+        return {**row, "sha256": None, "status": "unsupported"}
 
     same = db.find_file_version(
         conn, info["canvas_file_id"], info["file_updated_at"], info["size_bytes"]
@@ -243,18 +239,10 @@ def _load_file(conn: sqlite3.Connection, client: CanvasClient,
             raise CanvasError("file is locked")
         data = client.download(info["download_url"])
         digest = _sha256(data)
-        same = db.find_file_content(conn, digest)
-        if same is None:
-            return {**row, "sha256": digest, **_parse(data)}
-    return {**row, **{k: same[k] for k in ("sha256", "status", "extracted_text")}}
-
-
-def _parse(data: bytes) -> dict[str, str]:
-    try:
-        pdf = parse_pdf(data)
-    except ParseError:
-        return {"status": "parse_error", "extracted_text": ""}
-    return {"status": "needs_ocr" if pdf.needs_ocr else "parsed", "extracted_text": pdf.text}
+        with conn:
+            db.save_file(conn, digest, data)
+        return {**row, "sha256": digest, "status": "downloaded"}
+    return {**row, "sha256": same["sha256"], "status": same["status"]}
 
 
 # --- helpers -----------------------------------------------------------------
