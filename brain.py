@@ -2,8 +2,7 @@
 CanvasPanda brain: a plain OpenRouter chatbot.
 
 Reads the OpenRouter API key from apikey.txt (next to this file) and talks to
-the OpenAI-compatible chat completions endpoint. No tools yet; the agent tool
-loop will be added in agent.py later.
+the OpenAI-compatible chat completions endpoint. agent.py adds the tools.
 
 Run directly for a quick interactive test:
     python brain.py
@@ -13,6 +12,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -74,31 +74,39 @@ class Brain:
         msgs.extend(self.history)
         return msgs
 
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+    ) -> dict[str, Any]:
+        """Send messages as they are and return the model's message."""
+        body: dict[str, Any] = {"model": self.model, "messages": messages}
+        if tools:
+            body.update(tools=tools, tool_choice=tool_choice)
+        try:
+            resp = self.session.post(
+                OPENROUTER_URL, json=body, timeout=REQUEST_TIMEOUT_SECONDS
+            )
+        except requests.RequestException as exc:
+            raise BrainError(f"OpenRouter request failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise BrainError(f"OpenRouter returned {resp.status_code}: {resp.text[:500]}")
+        try:
+            message = resp.json()["choices"][0]["message"]
+            message["role"]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise BrainError(f"Unexpected OpenRouter response: {resp.text[:500]}") from exc
+        return message
+
     def chat(self, user_message: str) -> str:
         """Send one user message, keep the exchange in history, return the reply."""
         self.history.append({"role": "user", "content": user_message})
         try:
-            resp = self.session.post(
-                OPENROUTER_URL,
-                json={"model": self.model, "messages": self._messages()},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-        except requests.RequestException as exc:
+            reply = self.complete(self._messages()).get("content") or ""
+        except BrainError:
             self.history.pop()
-            raise BrainError(f"OpenRouter request failed: {exc}") from exc
-
-        if resp.status_code != 200:
-            self.history.pop()
-            raise BrainError(
-                f"OpenRouter returned {resp.status_code}: {resp.text[:500]}"
-            )
-
-        try:
-            reply = resp.json()["choices"][0]["message"]["content"] or ""
-        except (KeyError, IndexError, TypeError, ValueError) as exc:
-            self.history.pop()
-            raise BrainError(f"Unexpected OpenRouter response: {resp.text[:500]}") from exc
-
+            raise
         self.history.append({"role": "assistant", "content": reply})
         return reply
 

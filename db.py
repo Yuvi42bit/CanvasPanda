@@ -1,8 +1,9 @@
-"""SQLite schemas and queries for the two databases.
+"""SQLite schemas and queries for the three databases.
 
 sync.db    written by sync.py: what Canvas has, plus the raw PDF files
 parsed.db  written by parse.py: the same tables, plus the text of each PDF and
-           your bot_flags. This is the one the bot reads.
+           your bot_flags. This is the one the bot's tools read.
+brief.db   written by brief.py: only names and dates, for the bot's system prompt
 
 Item ids look like "assignment_123" / "announcement_456" (type + Canvas id), so
 one id identifies an item across both tables.
@@ -17,6 +18,7 @@ from typing import Any
 
 SYNC_PATH = Path(__file__).resolve().parent / "sync.db"
 PARSED_PATH = SYNC_PATH.with_name("parsed.db")
+BRIEF_PATH = SYNC_PATH.with_name("brief.db")
 TABLES = {"assignment": "assignments", "announcement": "announcements"}
 DEFAULT_FLAGS = {"done": False, "priority": None, "tags": [], "notes": ""}
 
@@ -106,20 +108,46 @@ CREATE TABLE IF NOT EXISTS files (
 PARSED_SCHEMA = _TABLES_SQL.replace(
     "$FLAGS", f"bot_flags TEXT NOT NULL DEFAULT '{json.dumps(DEFAULT_FLAGS)}',"
 ).replace("$TEXT", "extracted_text TEXT NOT NULL DEFAULT '',")
+BRIEF_SCHEMA = """
+CREATE TABLE IF NOT EXISTS courses (
+    course_id     INTEGER PRIMARY KEY,
+    official_name TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS assignments (
+    id         TEXT PRIMARY KEY,
+    course_id  INTEGER NOT NULL REFERENCES courses(course_id),
+    name       TEXT NOT NULL,
+    posted_at  TEXT,
+    updated_at TEXT,
+    due_at     TEXT
+);
+CREATE TABLE IF NOT EXISTS announcements (
+    id         TEXT PRIMARY KEY,
+    course_id  INTEGER NOT NULL REFERENCES courses(course_id),
+    name       TEXT NOT NULL,
+    posted_at  TEXT,
+    updated_at TEXT
+);
+"""
 
 
 class CourseLookupError(LookupError):
     """A class name matched no course, or more than one."""
 
 
-def connect_sync(path: str | Path = SYNC_PATH) -> sqlite3.Connection:
+def connect_sync(path: str | Path | None = None) -> sqlite3.Connection:
     """Open sync.db, creating it if needed."""
-    return _connect(path, SYNC_SCHEMA)
+    return _connect(path or SYNC_PATH, SYNC_SCHEMA)
 
 
-def connect_parsed(path: str | Path = PARSED_PATH) -> sqlite3.Connection:
+def connect_parsed(path: str | Path | None = None) -> sqlite3.Connection:
     """Open parsed.db, creating it if needed."""
-    return _connect(path, PARSED_SCHEMA)
+    return _connect(path or PARSED_PATH, PARSED_SCHEMA)
+
+
+def connect_brief(path: str | Path | None = None) -> sqlite3.Connection:
+    """Open brief.db, creating it if needed."""
+    return _connect(path or BRIEF_PATH, BRIEF_SCHEMA)
 
 
 def _connect(path: str | Path, schema: str) -> sqlite3.Connection:
@@ -260,6 +288,39 @@ def update_flags(
     conn.execute(f"UPDATE {table} SET bot_flags = {expr} WHERE id = ?", (*params, item_id))
     row = conn.execute(f"SELECT bot_flags FROM {table} WHERE id = ?", (item_id,)).fetchone()
     return json.loads(row[0]) if row else None
+
+
+def list_items(
+    conn: sqlite3.Connection, kind: str | None = None, course_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Items in parsed.db with their class, flags and attachments.
+
+    Leaves out items removed from Canvas and classes that are no longer active.
+    """
+    files: dict[str, list[dict[str, Any]]] = {}
+    for f in conn.execute(
+        "SELECT item_id, filename, status, extracted_text FROM attachments ORDER BY id"
+    ):
+        files.setdefault(f["item_id"], []).append(
+            {"filename": f["filename"], "status": f["status"], "text": f["extracted_text"]}
+        )
+    items = []
+    for name in [kind] if kind else TABLES:
+        rows = conn.execute(
+            f"""SELECT i.*, c.official_name AS course FROM {TABLES[name]} i
+                JOIN courses c USING (course_id)
+                WHERE i.removed_at IS NULL AND c.active
+                  AND (:course IS NULL OR i.course_id = :course)""",
+            {"course": course_id},
+        )
+        for row in rows:
+            item = {"type": name, **dict(row)}
+            for column in ("body_html", "content_hash", "removed_at"):
+                del item[column]
+            item["bot_flags"] = json.loads(item["bot_flags"])
+            item["attachments"] = files.get(item["id"], [])
+            items.append(item)
+    return items
 
 
 # --- attachments -------------------------------------------------------------

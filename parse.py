@@ -1,6 +1,6 @@
 """Build parsed.db from sync.db, extracting the text of every PDF with PyMuPDF.
 
-    python parse.py     run after sync.py; prints a summary as JSON
+    python parse.py     run after sync.py; also refreshes brief.db
 
 parsed.db has the same tables as sync.db, but each attachment also has its
 extracted_text and each item has your bot_flags, which are never overwritten.
@@ -20,6 +20,7 @@ from typing import Any
 import pymupdf
 
 import db
+from brief import build_brief
 
 SUBMITTED_STATES = {"submitted", "graded", "pending_review"}
 
@@ -143,4 +144,6 @@ def _copy_item(target: sqlite3.Connection, kind: str, item: dict[str, Any]) -> N
 if __name__ == "__main__":
     if not db.SYNC_PATH.exists():
         sys.exit("sync.db not found; run sync.py first")
-    print(json.dumps(run_parse(), indent=2, ensure_ascii=False))
+    summary = run_parse()
+    build_brief()
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
