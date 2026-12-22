@@ -1,27 +1,29 @@
 """Sync Canvas into sync.db, downloading only files that are new or changed.
 
-PDFs are stored as they are; parse.py turns them into text.
+PDFs are stored as they are; parse.py turns them into text. The files of items
+marked done are not looked at again.
 
-    python sync.py      runs a sync and prints the changelog as JSON
+    python -m canvaspanda.sync      runs a sync and prints the changelog as JSON
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import sys
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
-import db
-import tools
-from api import CanvasClient, CanvasError, get_client
+from . import config, db, tools
+from .api import CanvasClient, CanvasError, get_client
+from .brief import build_brief
+from .parse import run_parse
 
 DEFAULT_LOOKBACK_DAYS = 60
+SUBMITTED_STATES = {"submitted", "graded", "pending_review"}
 FETCHERS = {
     "assignment": tools.get_assignments,
     "announcement": tools.get_announcements,
@@ -38,10 +40,20 @@ TRACKED = {
 NOT_COLUMNS = {"type", "attachments", "linked_files"}
 
 
+def sync_all(on_progress: Callable[[str], None] = lambda step: None) -> dict[str, Any]:
+    """Canvas -> sync.db -> parsed.db -> brief.db. Returns the changelog."""
+    log = run_sync(on_progress=on_progress)
+    on_progress("reading PDFs")
+    log["pdfs"] = run_parse()
+    build_brief()
+    return log
+
+
 def run_sync(
     conn: sqlite3.Connection | None = None,
     client: CanvasClient | None = None,
     lookback_days: int | None = None,
+    on_progress: Callable[[str], None] = lambda step: None,
 ) -> dict[str, Any]:
     """Sync every active class and return the changelog.
 
@@ -51,15 +63,17 @@ def run_sync(
     client = client or get_client()
     if conn is None:
         with closing(db.connect_sync()) as own:
-            return run_sync(own, client, lookback_days)
+            return run_sync(own, client, lookback_days, on_progress)
     if lookback_days is None:
-        lookback_days = int(os.getenv("SYNC_LOOKBACK_DAYS") or DEFAULT_LOOKBACK_DAYS)
+        lookback_days = int(config.get("SYNC_LOOKBACK_DAYS") or DEFAULT_LOOKBACK_DAYS)
 
     started = datetime.now(timezone.utc)
     log: dict[str, Any] = {
         "added": [], "updated": [], "removed": [], "unchanged_count": 0, "errors": [],
     }
+    on_progress("finding your classes")
     for course in sync_courses(conn, client):
+        on_progress(course["official_name"])
         _sync_course(conn, client, course, started, lookback_days, log)
     with conn:
         db.delete_unused_files(conn)
@@ -169,18 +183,29 @@ def _sync_item(conn: sqlite3.Connection, client: CanvasClient, course: dict[str,
         else:
             row["updated_at"] = old["updated_at"]
 
-    # Downloads happen before the write transaction opens.
+    # Downloads happen before the write transaction opens. Work that is already
+    # done keeps the files it has: no checking, downloading or parsing.
     old_files = db.get_attachments(conn, item["id"])
-    files, errors = _sync_files(conn, client, item, old_files)
+    if old is not None and (db.get_flags(conn, item["id"]) or {}).get("done"):
+        files, errors = [_columns(f) for f in old_files.values()], []
+    else:
+        files, errors = _sync_files(conn, client, item, old_files)
     log["errors"] += [
         {"course": course["official_name"], "item": item["name"], "error": e} for e in errors
     ]
     if old is not None and _file_versions(old_files.values()) != _file_versions(files):
         changes.append("attachments")
 
+    # Only on the change to submitted, so a done you later undo stays undone.
+    newly_submitted = row.get("submission_state") in SUBMITTED_STATES and (
+        old is None or old["submission_state"] not in SUBMITTED_STATES
+    )
     with conn:
         db.save_item(conn, kind, row)
         db.save_attachments(conn, item["id"], files)
+        db.add_bot_entry(conn, kind, item["id"], course["official_name"], item["name"])
+        if newly_submitted:
+            db.update_flags(conn, item["id"], {"done": True})
 
     if old is None:
         log["added"].append(_entry(course, kind, item))
@@ -274,6 +299,6 @@ def _iso(moment: datetime) -> str:
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run_sync(), indent=2, ensure_ascii=False))
+        print(json.dumps(sync_all(), indent=2, ensure_ascii=False))
     except CanvasError as exc:
         sys.exit(f"Sync failed: {exc}")

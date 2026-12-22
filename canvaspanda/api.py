@@ -5,15 +5,14 @@ Knows nothing about courses or assignments; see tools.py for those.
 
 from __future__ import annotations
 
-import os
 import time
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from dotenv import load_dotenv
+
+from . import config
 
 TIMEOUT_SECONDS = 60
 MAX_ATTEMPTS = 4
@@ -32,7 +31,7 @@ class CanvasError(RuntimeError):
 class CanvasClient:
     def __init__(self, base_url: str, token: str) -> None:
         if not base_url or not token:
-            raise CanvasError("Set CANVAS_BASE_URL and CANVAS_API_TOKEN in .env")
+            raise CanvasError("Your Canvas account is not linked yet; run canvaspanda to link it")
         if "://" not in base_url:
             base_url = "https://" + base_url
         parts = urlsplit(base_url.strip())
@@ -129,8 +128,5 @@ class CanvasClient:
 
 @lru_cache(maxsize=1)
 def get_client() -> CanvasClient:
-    """The shared client, configured from .env."""
-    load_dotenv(Path(__file__).resolve().parent / ".env")
-    return CanvasClient(
-        os.getenv("CANVAS_BASE_URL", ""), os.getenv("CANVAS_API_TOKEN", "")
-    )
+    """The shared client, for the linked account."""
+    return CanvasClient(config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN"))

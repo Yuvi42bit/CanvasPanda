@@ -1,9 +1,13 @@
-"""SQLite schemas and queries for the three databases.
+"""SQLite schemas and queries for the four databases.
 
 sync.db    written by sync.py: what Canvas has, plus the raw PDF files
-parsed.db  written by parse.py: the same tables, plus the text of each PDF and
-           your bot_flags. This is the one the bot's tools read.
+parsed.db  written by parse.py: the same tables, plus the text of each PDF.
+           This is the one the bot's tools read.
 brief.db   written by brief.py: only names and dates, for the bot's system prompt
+sqlbot.db  the bot's own notebook: done, priority, tags and a note for every
+           assignment and announcement. Nothing from Canvas can replace these.
+
+sqlbot.db is attached to sync.db and parsed.db connections under the name "bot".
 
 Item ids look like "assignment_123" / "announcement_456" (type + Canvas id), so
 one id identifies an item across both tables.
@@ -13,16 +17,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any
 
-SYNC_PATH = Path(__file__).resolve().parent / "sync.db"
-PARSED_PATH = SYNC_PATH.with_name("parsed.db")
-BRIEF_PATH = SYNC_PATH.with_name("brief.db")
-TABLES = {"assignment": "assignments", "announcement": "announcements"}
-DEFAULT_FLAGS = {"done": False, "priority": None, "tags": [], "notes": ""}
+from .config import DATA_DIR
 
-# Shared by both databases. $FLAGS and $TEXT are columns only parsed.db has.
+TABLES = {"assignment": "assignments", "announcement": "announcements"}
+FLAG_NAMES = ("done", "priority", "tags", "note")
+
+# Shared by both databases. $TEXT is a column only parsed.db has.
 _TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS courses (
     course_id     INTEGER PRIMARY KEY,
@@ -54,7 +57,6 @@ CREATE TABLE IF NOT EXISTS assignments (
     score            REAL,
     url              TEXT,
     removed_at       TEXT,
-    $FLAGS
     UNIQUE (course_id, canvas_id)
 );
 CREATE TABLE IF NOT EXISTS announcements (
@@ -69,7 +71,6 @@ CREATE TABLE IF NOT EXISTS announcements (
     updated_at   TEXT,
     url          TEXT,
     removed_at   TEXT,
-    $FLAGS
     UNIQUE (course_id, canvas_id)
 );
 -- status in sync.db:   downloaded
@@ -98,16 +99,29 @@ CREATE INDEX IF NOT EXISTS idx_announcements_posted ON announcements(posted_at);
 CREATE INDEX IF NOT EXISTS idx_attachments_file ON attachments(canvas_file_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256);
 """
-SYNC_SCHEMA = _TABLES_SQL.replace("$FLAGS", "").replace("$TEXT", "") + """
+SYNC_SCHEMA = _TABLES_SQL.replace("$TEXT", "") + """
 -- PDF contents, stored once however many posts share the file.
 CREATE TABLE IF NOT EXISTS files (
     sha256  TEXT PRIMARY KEY,
     content BLOB NOT NULL
 );
 """
-PARSED_SCHEMA = _TABLES_SQL.replace(
-    "$FLAGS", f"bot_flags TEXT NOT NULL DEFAULT '{json.dumps(DEFAULT_FLAGS)}',"
-).replace("$TEXT", "extracted_text TEXT NOT NULL DEFAULT '',")
+PARSED_SCHEMA = _TABLES_SQL.replace("$TEXT", "extracted_text TEXT NOT NULL DEFAULT '',")
+BOT_SCHEMA = "".join(
+    f"""
+CREATE TABLE IF NOT EXISTS bot.{table} (
+    id         TEXT PRIMARY KEY,
+    class      TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    done       INTEGER NOT NULL DEFAULT 0,
+    priority   TEXT,
+    tags       TEXT NOT NULL DEFAULT '[]',
+    note       TEXT NOT NULL DEFAULT '',
+    updated_at TEXT
+);
+"""
+    for table in TABLES.values()
+)
 BRIEF_SCHEMA = """
 CREATE TABLE IF NOT EXISTS courses (
     course_id     INTEGER PRIMARY KEY,
@@ -135,26 +149,30 @@ class CourseLookupError(LookupError):
     """A class name matched no course, or more than one."""
 
 
-def connect_sync(path: str | Path | None = None) -> sqlite3.Connection:
+def connect_sync() -> sqlite3.Connection:
     """Open sync.db, creating it if needed."""
-    return _connect(path or SYNC_PATH, SYNC_SCHEMA)
+    return _connect("sync.db", SYNC_SCHEMA, with_bot=True)
 
 
-def connect_parsed(path: str | Path | None = None) -> sqlite3.Connection:
+def connect_parsed() -> sqlite3.Connection:
     """Open parsed.db, creating it if needed."""
-    return _connect(path or PARSED_PATH, PARSED_SCHEMA)
+    return _connect("parsed.db", PARSED_SCHEMA, with_bot=True)
 
 
-def connect_brief(path: str | Path | None = None) -> sqlite3.Connection:
+def connect_brief() -> sqlite3.Connection:
     """Open brief.db, creating it if needed."""
-    return _connect(path or BRIEF_PATH, BRIEF_SCHEMA)
+    return _connect("brief.db", BRIEF_SCHEMA)
 
 
-def _connect(path: str | Path, schema: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path, timeout=30)
+def _connect(name: str, schema: str, with_bot: bool = False) -> sqlite3.Connection:
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conn = sqlite3.connect(DATA_DIR / name, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(schema)
+    if with_bot:
+        conn.execute("ATTACH ? AS bot", (str(DATA_DIR / "sqlbot.db"),))
+        conn.executescript(BOT_SCHEMA)
     return conn
 
 
@@ -260,9 +278,7 @@ def get_course_items(
 
 
 def save_item(conn: sqlite3.Connection, kind: str, row: dict[str, Any]) -> None:
-    """Write Canvas fields. bot_flags (parsed.db) belongs to the user and is refused here."""
-    if "bot_flags" in row:
-        raise ValueError("Use update_flags to change bot_flags")
+    """Write what Canvas says about an item. Flags and notes are not touched."""
     upsert(conn, TABLES[kind], "id", row)
 
 
@@ -270,24 +286,49 @@ def mark_removed(conn: sqlite3.Connection, kind: str, item_id: str, now: str) ->
     conn.execute(f"UPDATE {TABLES[kind]} SET removed_at = ? WHERE id = ?", (now, item_id))
 
 
+def add_bot_entry(
+    conn: sqlite3.Connection, kind: str, item_id: str, course: str, name: str
+) -> None:
+    """Give an item its row in sqlbot.db, or refresh the name of the one it has."""
+    conn.execute(
+        f"""INSERT INTO bot.{TABLES[kind]} (id, class, name) VALUES (?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET class = excluded.class, name = excluded.name""",
+        (item_id, course, name),
+    )
+
+
+def get_flags(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | None:
+    """An item's done, priority, tags and note, or None if there is no such item."""
+    table = TABLES.get(item_id.split("_")[0])
+    row = table and conn.execute(
+        f"SELECT * FROM bot.{table} WHERE id = ?", (item_id,)
+    ).fetchone()
+    return _flags(row) if row else None
+
+
+def _flags(row: sqlite3.Row) -> dict[str, Any]:
+    return {"done": bool(row["done"]), "priority": row["priority"],
+            "tags": json.loads(row["tags"]), "note": row["note"]}
+
+
 def update_flags(
     conn: sqlite3.Connection, item_id: str, changes: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Set the given flags in parsed.db, keep the rest. Returns all flags, or None if no such item."""
-    table = TABLES.get(item_id.split("_")[0])
-    if table is None:
-        return None
-    unknown = set(changes) - set(DEFAULT_FLAGS)
+    """Set the given flags, keep the rest. Returns all flags, or None if no such item."""
+    unknown = set(changes) - set(FLAG_NAMES)
     if unknown:
         raise ValueError(f"Unknown flags: {', '.join(sorted(unknown))}")
-    # Done inside one UPDATE so a concurrent parse and chat can't lose a change.
-    expr, params = "bot_flags", []
-    for name, value in changes.items():
-        expr = f"json_set({expr}, '$.{name}', json(?))"
-        params.append(json.dumps(value))
-    conn.execute(f"UPDATE {table} SET bot_flags = {expr} WHERE id = ?", (*params, item_id))
-    row = conn.execute(f"SELECT bot_flags FROM {table} WHERE id = ?", (item_id,)).fetchone()
-    return json.loads(row[0]) if row else None
+    if changes and get_flags(conn, item_id) is not None:
+        values = {**changes, "now": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if "tags" in values:
+            values["tags"] = json.dumps(values["tags"], ensure_ascii=False)
+        conn.execute(
+            f"""UPDATE bot.{TABLES[item_id.split("_")[0]]}
+                SET {", ".join(f"{name} = :{name}" for name in changes)}, updated_at = :now
+                WHERE id = :id""",
+            {**values, "id": item_id},
+        )
+    return get_flags(conn, item_id)
 
 
 def list_items(
@@ -307,17 +348,20 @@ def list_items(
     items = []
     for name in [kind] if kind else TABLES:
         rows = conn.execute(
-            f"""SELECT i.*, c.official_name AS course FROM {TABLES[name]} i
+            f"""SELECT i.*, c.official_name AS course,
+                       b.done, b.priority, b.tags, b.note
+                FROM main.{TABLES[name]} i
                 JOIN courses c USING (course_id)
+                JOIN bot.{TABLES[name]} b ON b.id = i.id
                 WHERE i.removed_at IS NULL AND c.active
                   AND (:course IS NULL OR i.course_id = :course)""",
             {"course": course_id},
         )
         for row in rows:
             item = {"type": name, **dict(row)}
-            for column in ("body_html", "content_hash", "removed_at"):
+            for column in ("body_html", "content_hash", "removed_at", *FLAG_NAMES):
                 del item[column]
-            item["bot_flags"] = json.loads(item["bot_flags"])
+            item["bot_flags"] = _flags(row)
             item["attachments"] = files.get(item["id"], [])
             items.append(item)
     return items

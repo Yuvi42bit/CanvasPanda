@@ -6,18 +6,12 @@ can look up the details with its tools.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from dotenv import load_dotenv
-
-import db
-
-load_dotenv(Path(__file__).resolve().parent / ".env")
+from . import config, db
 
 
 def build_brief(
@@ -74,7 +68,7 @@ def brief_text(conn: sqlite3.Connection) -> str:
 
 
 def now_local() -> datetime:
-    zone = os.getenv("TIMEZONE")
+    zone = config.get("TIMEZONE")
     return datetime.now(ZoneInfo(zone)) if zone else datetime.now().astimezone()
 
 
@@ -82,7 +76,7 @@ def local_time(value: str | None) -> str | None:
     """A Canvas UTC time in the student's own time zone, with the weekday."""
     if not value:
         return None
-    zone = os.getenv("TIMEZONE")
+    zone = config.get("TIMEZONE")
     moment = datetime.fromisoformat(value).astimezone(ZoneInfo(zone) if zone else None)
     return moment.strftime("%a %Y-%m-%d %H:%M")
 

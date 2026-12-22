@@ -1,17 +1,15 @@
 """Build parsed.db from sync.db, extracting the text of every PDF with PyMuPDF.
 
-    python parse.py     run after sync.py; also refreshes brief.db
+    python -m canvaspanda.parse     run after sync.py; also refreshes brief.db
 
 parsed.db has the same tables as sync.db, but each attachment also has its
-extracted_text and each item has your bot_flags, which are never overwritten.
-PDFs that were already parsed are not parsed again.
+extracted_text. PDFs that were already parsed are not parsed again.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
-import sys
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,10 +17,8 @@ from typing import Any
 
 import pymupdf
 
-import db
-from brief import build_brief
-
-SUBMITTED_STATES = {"submitted", "graded", "pending_review"}
+from . import db
+from .brief import build_brief
 
 
 class ParseError(RuntimeError):
@@ -84,7 +80,7 @@ def run_parse(
         _copy_courses(source, target)
         for kind, table in db.TABLES.items():
             for item in source.execute(f"SELECT * FROM {table}").fetchall():
-                _copy_item(target, kind, dict(item))
+                db.save_item(target, kind, dict(item))
                 db.save_attachments(target, item["id"], by_item.get(item["id"], []))
     return log
 
@@ -128,22 +124,7 @@ def _copy_courses(source: sqlite3.Connection, target: sqlite3.Connection) -> Non
     )
 
 
-def _copy_item(target: sqlite3.Connection, kind: str, item: dict[str, Any]) -> None:
-    submitted = item.get("submission_state") in SUBMITTED_STATES
-    if submitted:
-        old = target.execute(
-            "SELECT submission_state FROM assignments WHERE id = ?", (item["id"],)
-        ).fetchone()
-        # Only on the change to submitted, so a done you later undo stays undone.
-        submitted = old is None or old[0] not in SUBMITTED_STATES
-    db.save_item(target, kind, item)
-    if submitted:
-        db.update_flags(target, item["id"], {"done": True})
-
-
 if __name__ == "__main__":
-    if not db.SYNC_PATH.exists():
-        sys.exit("sync.db not found; run sync.py first")
     summary = run_parse()
     build_brief()
     print(json.dumps(summary, indent=2, ensure_ascii=False))

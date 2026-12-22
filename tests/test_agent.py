@@ -10,10 +10,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import agent
-import db
-from brain import BrainError
-from brief import brief_text, build_brief
+from canvaspanda import agent, db
+from canvaspanda.brain import BrainError
+from canvaspanda.brief import brief_text, build_brief
 
 
 def day(offset):
@@ -32,6 +31,7 @@ def seed(conn):
                 "id": f"{kind}_{n}", "canvas_id": n, "course_id": course, "name": name,
                 "body_text": text, "body_html": "", "content_hash": "x",
                 "posted_at": day(posted), "updated_at": day(posted), **extra})
+            db.add_bot_entry(conn, kind, f"{kind}_{n}", "class", name)
 
         add("assignment", 1, 1, "Cell Lab", "Write up the osmosis lab.", -3, due_at=day(2))
         add("assignment", 2, 1, "Reading Log", "Log your reading.", -40)
@@ -72,17 +72,16 @@ class AgentTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        for name in ("PARSED_PATH", "BRIEF_PATH"):
-            patcher = mock.patch.object(db, name, Path(folder.name) / name)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(db, "DATA_DIR", Path(folder.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.conn = db.connect_parsed()
         self.addCleanup(self.conn.close)
         seed(self.conn)
         build_brief()
 
     def tool(self, name, **args):
-        return json.loads(agent.run_tool(self.conn, name, json.dumps(args)))
+        return agent.run_tool(self.conn, name, json.dumps(args))
 
     def test_brief(self):
         with closing(db.connect_brief()) as brief:
@@ -115,7 +114,9 @@ class AgentTest(unittest.TestCase):
         out = self.tool("update_bot_flags", id="assignment_1", done=True, remove_tags=["a"],
                         add_note="two", priority="high")
         self.assertEqual(out["bot_flags"],
-                         {"done": True, "priority": "high", "tags": ["b"], "notes": "one\ntwo"})
+                         {"done": True, "priority": "high", "tags": ["b"], "note": "one\ntwo"})
+        out = self.tool("update_bot_flags", id="assignment_1", replace_note="")
+        self.assertEqual(out["bot_flags"]["note"], "")
         for bad in ({"id": "assignment_99", "done": True}, {"id": "assignment_1", "done": "yes"},
                     {"id": "assignment_1"}, {"nope": 1}):
             self.assertIn("error", self.tool("update_bot_flags", **bad))

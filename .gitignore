@@ -3,3 +3,5 @@ apikey.txt
 *.db-journal
 __pycache__/
 .env
+*.egg-info/
+build/

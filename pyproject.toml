@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "canvaspanda"
+description = "A homework assistant for Canvas, in your terminal"
+readme = "README.md"
+requires-python = ">=3.11"
+dynamic = ["version"]
+dependencies = [
+    "prompt_toolkit>=3.0.40",
+    "pymupdf>=1.24.3",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+    "rich>=13.7",
+    "tzdata; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+server = ["fastapi>=0.110", "uvicorn>=0.29"]
+
+[project.scripts]
+canvaspanda = "canvaspanda.cli:main"
+
+[tool.setuptools]
+packages = ["canvaspanda"]
+
+[tool.setuptools.dynamic]
+version = { attr = "canvaspanda.__version__" }

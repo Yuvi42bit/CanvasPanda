@@ -5,6 +5,7 @@
 
 import json
 import sys
+import tempfile
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -16,11 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import api
-import db
-import parse
-import sync
-import tools
+from canvaspanda import api, db, parse, sync, tools
 
 
 def ago(days):
@@ -104,11 +101,16 @@ class SyncTest(unittest.TestCase):
         self.blobs = {"/files/50/download": pdf("Linked worksheet"),
                       "/files/51/download": pdf("Problems 1-20")}
         self.client = api.CanvasClient(self.base, "tok")
-        self.conn = db.connect_sync(":memory:")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patcher = mock.patch.object(db, "DATA_DIR", Path(folder.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.conn = db.connect_sync()
         self.addCleanup(self.conn.close)
-        self.parsed = db.connect_parsed(":memory:")
+        self.parsed = db.connect_parsed()
         self.addCleanup(self.parsed.close)
-        patcher = mock.patch("api.time.sleep")
+        patcher = mock.patch("canvaspanda.api.time.sleep")
         self.sleep = patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -146,33 +148,54 @@ class SyncTest(unittest.TestCase):
 
     def test_edits_keep_flags(self):
         self.sync()
-        db.update_flags(self.parsed, "assignment_10", {"tags": ["big"], "notes": "ask"})
+        with self.parsed:
+            db.update_flags(self.parsed, "assignment_10", {"tags": ["big"], "note": "ask"})
         self.essay.update(description="<p>New</p>", updated_at=ago(0))
         self.news["message"] = "<p>Changed</p>"
         log = self.sync()
         self.assertEqual({e["id"]: e["changes"] for e in log["updated"]},
                          {"assignment_10": ["text", "attachments"], "announcement_10": ["text"]})
-        self.assertEqual(json.loads(self.row("assignment_10")["bot_flags"]),
-                         {"done": False, "priority": None, "tags": ["big"], "notes": "ask"})
+        self.assertEqual(db.get_flags(self.parsed, "assignment_10"),
+                         {"done": False, "priority": None, "tags": ["big"], "note": "ask"})
 
     def test_submission_sets_done_once(self):
         self.sync()
-        db.update_flags(self.parsed, "assignment_10", {"tags": ["big"]})
+        with self.parsed:
+            db.update_flags(self.parsed, "assignment_10", {"tags": ["big"]})
         self.essay["submission"] = {"workflow_state": "submitted", "submitted_at": ago(0)}
         self.assertEqual(self.sync()["updated"][0]["changes"], ["submission"])
-        flags = json.loads(self.row("assignment_10")["bot_flags"])
+        flags = db.get_flags(self.parsed, "assignment_10")
         self.assertEqual((flags["done"], flags["tags"]), (True, ["big"]))
 
-        db.update_flags(self.parsed, "assignment_10", {"done": False})
+        with self.parsed:
+            db.update_flags(self.parsed, "assignment_10", {"done": False})
         self.essay["submission"].update(workflow_state="graded", score=9)
         self.sync()
-        self.assertFalse(json.loads(self.row("assignment_10")["bot_flags"])["done"])
+        self.assertFalse(db.get_flags(self.parsed, "assignment_10")["done"])
+
+    def test_done_items_keep_their_files(self):
+        self.sync()
+        with self.parsed:
+            db.update_flags(self.parsed, "assignment_10", {"done": True, "note": "part 1"})
+        self.linked["updated_at"] = ago(0)
+        self.blobs["/files/50/download"] = pdf("New version")
+        self.essay["due_at"] = ago(-9)
+        self.assertEqual(self.sync()["updated"][0]["changes"], ["due_at"])
+        self.assertFalse([h for h in self.hits if "/files/50" in h])
+        self.assertEqual(self.parse_log["parsed"], [])
+        self.assertEqual(db.get_attachments(self.parsed, "assignment_10")[50]["extracted_text"],
+                         "Linked worksheet")
+        with self.parsed:  # reopening it catches up
+            db.update_flags(self.parsed, "assignment_10", {"done": False})
+        self.sync()
+        self.assertEqual(self.parse_log["parsed"], ["worksheet.pdf"])
+        self.assertEqual(db.get_flags(self.parsed, "assignment_10")["note"], "part 1")
 
     def test_replaced_pdf(self):
         self.sync()
         # Re-uploaded but identical: downloaded, not re-parsed, not reported.
         self.linked["updated_at"] = ago(1)
-        with mock.patch("parse.parse_pdf") as parse_pdf:
+        with mock.patch("canvaspanda.parse.parse_pdf") as parse_pdf:
             self.assertEqual(self.sync()["updated"], [])
             parse_pdf.assert_not_called()
         self.assertIn("/files/50/download", self.hits)

@@ -1,20 +1,17 @@
 """
 CanvasPanda brain: a plain OpenRouter chatbot.
 
-Reads the OpenRouter API key from apikey.txt (next to this file) and talks to
-the OpenAI-compatible chat completions endpoint. agent.py adds the tools.
-
-Run directly for a quick interactive test:
-    python brain.py
+Talks to the OpenAI-compatible chat completions endpoint with the key from
+apikey.txt (see config.py). agent.py adds the tools.
 """
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 from typing import Any
 
 import requests
+
+from . import config
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1214"
@@ -22,8 +19,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are CanvasPanda, a concise homework and announcement assistant "
     "for a student."
 )
-APIKEY_PATH = Path(__file__).resolve().parent / "apikey.txt"
-PLACEHOLDER = "PASTE_YOUR_OPENROUTER_KEY_HERE"
+KEY_URL = "https://openrouter.ai/api/v1/key"
 REQUEST_TIMEOUT_SECONDS = 120
 
 
@@ -31,14 +27,27 @@ class BrainError(RuntimeError):
     """Raised when the brain cannot be configured or the API call fails."""
 
 
-def load_api_key(path: Path = APIKEY_PATH) -> str:
+def load_api_key() -> str:
     """Return the OpenRouter key stored in apikey.txt."""
-    if not path.is_file():
-        raise BrainError(f"API key file not found: {path}")
-    key = path.read_text(encoding="utf-8").strip()
-    if not key or key == PLACEHOLDER:
-        raise BrainError(f"Put your OpenRouter API key in {path}")
+    key = config.get_api_key()
+    if not key:
+        raise BrainError("No OpenRouter key yet; run canvaspanda to add one")
     return key
+
+
+def check_api_key(key: str) -> bool:
+    """Ask OpenRouter whether a key is valid."""
+    try:
+        resp = requests.get(
+            KEY_URL, headers={"Authorization": f"Bearer {key}"}, timeout=30
+        )
+    except requests.RequestException as exc:
+        raise BrainError(f"Could not reach OpenRouter: {type(exc).__name__}") from exc
+    if resp.status_code in (401, 403):
+        return False
+    if not resp.ok:
+        raise BrainError(f"OpenRouter returned {resp.status_code}")
+    return True
 
 
 class Brain:
@@ -91,7 +100,7 @@ class Brain:
         except requests.RequestException as exc:
             raise BrainError(f"OpenRouter request failed: {exc}") from exc
         if resp.status_code != 200:
-            raise BrainError(f"OpenRouter returned {resp.status_code}: {resp.text[:500]}")
+            raise BrainError(f"OpenRouter returned {resp.status_code}: {_reason(resp)}")
         try:
             message = resp.json()["choices"][0]["message"]
             message["role"]
@@ -111,33 +120,8 @@ class Brain:
         return reply
 
 
-def _interactive() -> int:
+def _reason(resp: requests.Response) -> str:
     try:
-        brain = Brain()
-    except BrainError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"CanvasPanda brain ({brain.model}). Type /reset or /quit.")
-    while True:
-        try:
-            line = input("you> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-        if not line:
-            continue
-        if line in {"/quit", "/exit"}:
-            return 0
-        if line == "/reset":
-            brain.reset()
-            print("(conversation cleared)")
-            continue
-        try:
-            print(f"panda> {brain.chat(line)}")
-        except BrainError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-
-
-if __name__ == "__main__":
-    sys.exit(_interactive())
+        return resp.json()["error"]["message"]
+    except (KeyError, TypeError, ValueError):
+        return resp.text[:300]

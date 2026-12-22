@@ -17,8 +17,8 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
 
-import db
-from api import CanvasClient, get_client
+from . import db
+from .api import CanvasClient, get_client
 
 Item = dict[str, Any]
 
