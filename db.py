@@ -1,0 +1,277 @@
+"""SQLite schema and queries.
+
+Item ids look like "assignment_123" / "announcement_456" (type + Canvas id), so
+one id identifies an item across both tables.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PATH = Path(__file__).resolve().parent / "canvaspanda.db"
+TABLES = {"assignment": "assignments", "announcement": "announcements"}
+DEFAULT_FLAGS = {"done": False, "priority": None, "tags": [], "notes": ""}
+_FLAGS_SQL = json.dumps(DEFAULT_FLAGS)
+
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS courses (
+    course_id     INTEGER PRIMARY KEY,
+    official_name TEXT NOT NULL,
+    course_code   TEXT,
+    active        INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+-- One alias may fit several classes; resolve_course reports that as ambiguous.
+CREATE TABLE IF NOT EXISTS course_aliases (
+    alias     TEXT NOT NULL,
+    course_id INTEGER NOT NULL REFERENCES courses(course_id) ON DELETE CASCADE,
+    PRIMARY KEY (alias, course_id)
+);
+CREATE TABLE IF NOT EXISTS assignments (
+    id               TEXT PRIMARY KEY,
+    canvas_id        INTEGER NOT NULL,
+    course_id        INTEGER NOT NULL REFERENCES courses(course_id),
+    name             TEXT NOT NULL,
+    body_text        TEXT NOT NULL,
+    body_html        TEXT NOT NULL,
+    content_hash     TEXT NOT NULL,
+    posted_at        TEXT,
+    updated_at       TEXT,
+    due_at           TEXT,
+    submission_state TEXT,
+    submitted_at     TEXT,
+    score            REAL,
+    url              TEXT,
+    removed_at       TEXT,
+    bot_flags        TEXT NOT NULL DEFAULT '{_FLAGS_SQL}',
+    UNIQUE (course_id, canvas_id)
+);
+CREATE TABLE IF NOT EXISTS announcements (
+    id           TEXT PRIMARY KEY,
+    canvas_id    INTEGER NOT NULL,
+    course_id    INTEGER NOT NULL REFERENCES courses(course_id),
+    name         TEXT NOT NULL,
+    body_text    TEXT NOT NULL,
+    body_html    TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    posted_at    TEXT,
+    updated_at   TEXT,
+    url          TEXT,
+    removed_at   TEXT,
+    bot_flags    TEXT NOT NULL DEFAULT '{_FLAGS_SQL}',
+    UNIQUE (course_id, canvas_id)
+);
+-- status: parsed | needs_ocr | parse_error | unsupported (not a PDF)
+--         | unavailable (locked or not downloadable; retried every sync)
+CREATE TABLE IF NOT EXISTS attachments (
+    id              INTEGER PRIMARY KEY,
+    item_id         TEXT NOT NULL,
+    canvas_file_id  INTEGER NOT NULL,
+    filename        TEXT NOT NULL,
+    content_type    TEXT,
+    size_bytes      INTEGER,
+    file_updated_at TEXT,
+    sha256          TEXT,
+    status          TEXT NOT NULL,
+    extracted_text  TEXT NOT NULL DEFAULT '',
+    UNIQUE (item_id, canvas_file_id)
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+    course_id      INTEGER PRIMARY KEY REFERENCES courses(course_id),
+    last_synced_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assignments_due ON assignments(due_at);
+CREATE INDEX IF NOT EXISTS idx_announcements_posted ON announcements(posted_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_file ON attachments(canvas_file_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_sha ON attachments(sha256);
+"""
+
+
+class CourseLookupError(LookupError):
+    """A class name matched no course, or more than one."""
+
+
+def connect(path: str | Path | None = None) -> sqlite3.Connection:
+    """Open the database, creating the schema if needed."""
+    conn = sqlite3.connect(path or os.getenv("CANVASPANDA_DB") or DEFAULT_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _upsert(conn: sqlite3.Connection, table: str, key: str, row: dict[str, Any]) -> None:
+    """Insert, or update only the given columns. Names come from code, not input."""
+    cols = list(row)
+    updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(cols)}) "
+        f"VALUES ({', '.join(':' + c for c in cols)}) "
+        f"ON CONFLICT ({key}) DO UPDATE SET {updates}",
+        row,
+    )
+
+
+# --- courses -----------------------------------------------------------------
+
+def save_course(
+    conn: sqlite3.Connection, course: dict[str, Any], aliases: list[str], now: str
+) -> None:
+    """Save a class. Aliases are only generated once, so your edits stick."""
+    is_new = conn.execute(
+        "SELECT 1 FROM courses WHERE course_id = ?", (course["course_id"],)
+    ).fetchone() is None
+    conn.execute(
+        """INSERT INTO courses
+               (course_id, official_name, course_code, created_at, updated_at)
+           VALUES (:course_id, :official_name, :course_code, :now, :now)
+           ON CONFLICT (course_id) DO UPDATE SET
+               official_name = excluded.official_name,
+               course_code = excluded.course_code,
+               active = 1,
+               updated_at = excluded.updated_at""",
+        {**course, "now": now},
+    )
+    if is_new:
+        for alias in aliases:
+            add_alias(conn, course["course_id"], alias)
+
+
+def deactivate_other_courses(conn: sqlite3.Connection, active_ids: list[int]) -> None:
+    marks = ",".join("?" * len(active_ids))
+    conn.execute(
+        f"UPDATE courses SET active = 0 WHERE course_id NOT IN ({marks})", active_ids
+    )
+
+
+def _normalize(name: str) -> str:
+    return " ".join(name.lower().split())
+
+
+def add_alias(conn: sqlite3.Connection, course_id: int, alias: str) -> None:
+    conn.execute(
+        "INSERT OR IGNORE INTO course_aliases VALUES (?, ?)",
+        (_normalize(alias), course_id),
+    )
+
+
+def resolve_course(conn: sqlite3.Connection, course: int | str) -> int:
+    """Turn a course id, alias or part of a class name into a course id."""
+    text = _normalize(str(course))
+    if text.isdigit():
+        return int(text)
+    rows = conn.execute(
+        """SELECT c.course_id, c.official_name FROM courses c
+           JOIN course_aliases a USING (course_id)
+           WHERE c.active AND a.alias = ?""",
+        (text,),
+    ).fetchall()
+    if not rows and text:
+        rows = conn.execute(
+            """SELECT course_id, official_name FROM courses
+               WHERE active AND instr(lower(official_name), ?) > 0""",
+            (text,),
+        ).fetchall()
+    if len(rows) == 1:
+        return rows[0]["course_id"]
+    if not rows:
+        raise CourseLookupError(f"No class matches {course!r}")
+    names = ", ".join(r["official_name"] for r in rows)
+    raise CourseLookupError(f"{course!r} matches several classes: {names}")
+
+
+def get_last_synced(conn: sqlite3.Connection, course_id: int) -> str | None:
+    row = conn.execute(
+        "SELECT last_synced_at FROM sync_state WHERE course_id = ?", (course_id,)
+    ).fetchone()
+    return row[0] if row else None
+
+
+def set_last_synced(conn: sqlite3.Connection, course_id: int, now: str) -> None:
+    _upsert(conn, "sync_state", "course_id",
+            {"course_id": course_id, "last_synced_at": now})
+
+
+# --- items -------------------------------------------------------------------
+
+def get_course_items(
+    conn: sqlite3.Connection, kind: str, course_id: int
+) -> dict[str, sqlite3.Row]:
+    rows = conn.execute(f"SELECT * FROM {TABLES[kind]} WHERE course_id = ?", (course_id,))
+    return {row["id"]: row for row in rows}
+
+
+def save_item(conn: sqlite3.Connection, kind: str, row: dict[str, Any]) -> None:
+    """Write Canvas fields. bot_flags belongs to the user and is refused here."""
+    if "bot_flags" in row:
+        raise ValueError("Use update_flags to change bot_flags")
+    _upsert(conn, TABLES[kind], "id", row)
+
+
+def mark_removed(conn: sqlite3.Connection, kind: str, item_id: str, now: str) -> None:
+    conn.execute(f"UPDATE {TABLES[kind]} SET removed_at = ? WHERE id = ?", (now, item_id))
+
+
+def update_flags(
+    conn: sqlite3.Connection, item_id: str, changes: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Set the given flags, keep the rest. Returns all flags, or None if no such item."""
+    table = TABLES.get(item_id.split("_")[0])
+    if table is None:
+        return None
+    unknown = set(changes) - set(DEFAULT_FLAGS)
+    if unknown:
+        raise ValueError(f"Unknown flags: {', '.join(sorted(unknown))}")
+    # Done inside one UPDATE so a concurrent sync and chat can't lose a change.
+    expr, params = "bot_flags", []
+    for name, value in changes.items():
+        expr = f"json_set({expr}, '$.{name}', json(?))"
+        params.append(json.dumps(value))
+    conn.execute(f"UPDATE {table} SET bot_flags = {expr} WHERE id = ?", (*params, item_id))
+    row = conn.execute(f"SELECT bot_flags FROM {table} WHERE id = ?", (item_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+# --- attachments -------------------------------------------------------------
+
+def get_attachments(conn: sqlite3.Connection, item_id: str) -> dict[int, sqlite3.Row]:
+    rows = conn.execute("SELECT * FROM attachments WHERE item_id = ?", (item_id,))
+    return {row["canvas_file_id"]: row for row in rows}
+
+
+def find_file_version(
+    conn: sqlite3.Connection, file_id: int, updated_at: str | None, size: int | None
+) -> sqlite3.Row | None:
+    """This exact version of a file, if any item already has it."""
+    return conn.execute(
+        """SELECT * FROM attachments
+           WHERE canvas_file_id = ? AND file_updated_at = ? AND size_bytes IS ?
+             AND status != 'unavailable' LIMIT 1""",
+        (file_id, updated_at, size),
+    ).fetchone()
+
+
+def find_file_content(conn: sqlite3.Connection, sha256: str) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM attachments WHERE sha256 = ? LIMIT 1", (sha256,)
+    ).fetchone()
+
+
+def save_attachments(
+    conn: sqlite3.Connection, item_id: str, rows: list[dict[str, Any]]
+) -> None:
+    """Make an item's attachments exactly `rows`."""
+    keep = [row["canvas_file_id"] for row in rows]
+    conn.execute(
+        f"""DELETE FROM attachments WHERE item_id = ?
+            AND canvas_file_id NOT IN ({','.join('?' * len(keep))})""",
+        (item_id, *keep),
+    )
+    for row in rows:
+        _upsert(conn, "attachments", "item_id, canvas_file_id",
+                {**row, "item_id": item_id})
