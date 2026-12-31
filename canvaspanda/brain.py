@@ -20,6 +20,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "for a student."
 )
 KEY_URL = "https://openrouter.ai/api/v1/key"
+BALANCE_URL = "https://openrouter.ai/api/v1/credits"
+KEYS_URL = "https://openrouter.ai/settings/keys"
+CREDITS_URL = "https://openrouter.ai/settings/credits"
 REQUEST_TIMEOUT_SECONDS = 120
 
 
@@ -32,6 +35,11 @@ class BrainError(RuntimeError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+def current_model() -> str:
+    """The model chosen with `canvaspanda model`, or the default."""
+    return config.get("CANVASPANDA_MODEL") or DEFAULT_MODEL
 
 
 def load_api_key() -> str:
@@ -57,17 +65,31 @@ def check_api_key(key: str) -> bool:
     return True
 
 
+def get_balance(key: str) -> float | None:
+    """Dollars this key can still spend, or None if that can't be checked."""
+    headers = {"Authorization": f"Bearer {key}"}
+    try:
+        credits = requests.get(BALANCE_URL, headers=headers, timeout=15).json()["data"]
+        left = float(credits["total_credits"]) - float(credits["total_usage"])
+        limit = requests.get(KEY_URL, headers=headers, timeout=15).json()["data"]
+        if limit.get("limit_remaining") is not None:
+            left = min(left, float(limit["limit_remaining"]))
+    except (requests.RequestException, KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return left
+
+
 class Brain:
     """Stateful wrapper around one OpenRouter chat conversation."""
 
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         system_prompt: str | None = DEFAULT_SYSTEM_PROMPT,
     ) -> None:
         self.api_key = api_key or load_api_key()
-        self.model = model
+        self.model = model or current_model()
         self.history: list[dict[str, str]] = []
         self.system_prompt = system_prompt
         self.session = requests.Session()
@@ -130,6 +152,8 @@ class Brain:
 
 
 def _reason(resp: requests.Response) -> str:
+    if resp.status_code == 402:
+        return f"your balance is too low. Add credits at {CREDITS_URL}"
     try:
         return resp.json()["error"]["message"]
     except (KeyError, TypeError, ValueError):

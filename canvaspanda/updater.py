@@ -24,7 +24,8 @@ def update() -> int:
               "Run the install command from the README again:\n"
               "  https://github.com/Yuvi42bit/CanvasPanda")
         return 1
-    print("Updating CanvasPanda...", flush=True)
+    progress = "Updating CanvasPanda..."
+    print(progress, end="", flush=True)
     # The new version's own code runs in a new Python; this one has the old loaded.
     fresh = [sys.executable, "-I", "-m", "canvaspanda"]
     output = ""
@@ -35,12 +36,13 @@ def update() -> int:
     ):
         code, output = _run(command)
         if code != 0:
-            print(output)
+            print("\n" + output)
             print("The update failed. Close every CanvasPanda window and try again.")
             return code
     version = output.split()[-1]
-    print(f"You already have the newest version, {version}." if version == __version__
-          else f"Updated to {version}.")
+    result = (f"You already have the newest version, {version}." if version == __version__
+              else f"Updated to {version}.")
+    print("\r" + result.ljust(len(progress)))  # over the progress line
     return 0
 
 

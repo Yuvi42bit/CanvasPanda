@@ -278,6 +278,13 @@ class Agent:
     def reset(self) -> None:
         self.history.clear()
 
+    def use_brain(self, brain: Brain) -> None:
+        """Switch key or model and keep the conversation."""
+        self.brain = brain
+        for message in self.history:  # one model's hidden reasoning can't go to another
+            message.pop("reasoning", None)
+            message.pop("reasoning_details", None)
+
     def chat(
         self, message: str,
         on_tool: Callable[[str, dict[str, Any]], None] = lambda name, result: None,

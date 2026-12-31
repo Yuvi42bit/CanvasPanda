@@ -13,7 +13,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pymupdf
 
@@ -58,19 +58,24 @@ def parse_pdf(source: bytes | str | Path) -> ParsedPDF:
 
 
 def run_parse(
-    source: sqlite3.Connection | None = None, target: sqlite3.Connection | None = None
+    source: sqlite3.Connection | None = None,
+    target: sqlite3.Connection | None = None,
+    on_progress: Callable[[str], None] = lambda step: None,
 ) -> dict[str, Any]:
-    """Bring parsed.db (target) up to date with sync.db (source)."""
+    """Bring parsed.db (target) up to date with sync.db (source).
+
+    Which PDFs are new or changed is settled by hash before any is parsed.
+    """
     if source is None:
         with closing(db.connect_sync()) as own:
-            return run_parse(own, target)
+            return run_parse(own, target, on_progress)
     if target is None:
         with closing(db.connect_parsed()) as own:
-            return run_parse(source, own)
+            return run_parse(source, own, on_progress)
 
     # Parse first, so parsed.db is only locked for the quick copy afterwards.
     attachments = [dict(r) for r in source.execute("SELECT * FROM attachments ORDER BY id")]
-    log = _add_text(source, target, attachments)
+    log = _add_text(source, target, attachments, on_progress)
     by_item: dict[str, list[dict[str, Any]]] = {}
     for row in attachments:
         del row["id"]
@@ -86,7 +91,8 @@ def run_parse(
 
 
 def _add_text(source: sqlite3.Connection, target: sqlite3.Connection,
-              attachments: list[dict[str, Any]]) -> dict[str, Any]:
+              attachments: list[dict[str, Any]],
+              on_progress: Callable[[str], None]) -> dict[str, Any]:
     """Fill in extracted_text and the final status of each attachment."""
     log: dict[str, Any] = {"parsed": [], "needs_ocr": [], "errors": [], "already_parsed_count": 0}
     done = {
@@ -94,12 +100,15 @@ def _add_text(source: sqlite3.Connection, target: sqlite3.Connection,
         for r in target.execute("SELECT * FROM attachments WHERE sha256 IS NOT NULL")
     }
     log["already_parsed_count"] = len(done.keys() & {a["sha256"] for a in attachments})
+    changed = {a["sha256"] for a in attachments if a["sha256"]} - done.keys()
     for row in attachments:
         sha = row["sha256"]
         if sha is None:  # not a PDF, or never downloaded
             row["extracted_text"] = ""
             continue
-        if sha not in done:
+        if sha in changed:
+            changed.remove(sha)
+            on_progress(f"reading {row['filename']}")
             try:
                 pdf = parse_pdf(db.get_file(source, sha))
             except ParseError as exc:

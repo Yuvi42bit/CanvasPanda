@@ -23,7 +23,13 @@ The first run asks for your Canvas address, a Canvas access token, and an
 [OpenRouter key](https://openrouter.ai/keys) (your OpenRouter account needs some credit).
 If either one expires or stops working, CanvasPanda asks for a new one.
 
-`canvaspanda update` gets the newest version, and `canvaspanda version` shows yours.
+| | |
+|---|---|
+| `canvaspanda` | open CanvasPanda |
+| `canvaspanda update` | update to the newest version |
+| `canvaspanda version` | show the version |
+| `canvaspanda model` | choose the AI model |
+| `canvaspanda key` | show or change your Canvas token and OpenRouter key |
 
 ## Commands in the app
 
@@ -32,7 +38,8 @@ If either one expires or stops working, CanvasPanda asks for a new one.
 | `/sync` | check Canvas for anything new (also happens every time you open it) |
 | `/notes` | show what is marked done and every note |
 | `/clear` | start a new conversation |
-| `/link` | change your Canvas account or OpenRouter key |
+| `/model` | choose the AI model; `/model default` goes back to the standard one |
+| `/key` | show or change your Canvas token and OpenRouter key |
 | `/exit` | quit |
 
 ## Your data

@@ -1,8 +1,8 @@
 """Where CanvasPanda keeps its settings and databases.
 
 Everything is in ~/.canvaspanda (set CANVASPANDA_HOME to move it):
-    .env         CANVAS_BASE_URL, CANVAS_API_TOKEN, optional TIMEZONE and
-                 SYNC_LOOKBACK_DAYS
+    .env         CANVAS_BASE_URL, CANVAS_API_TOKEN, optional
+                 CANVASPANDA_MODEL, TIMEZONE and SYNC_LOOKBACK_DAYS
     apikey.txt   OpenRouter key
     *.db         see db.py
 """

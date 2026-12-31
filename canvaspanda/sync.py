@@ -43,8 +43,8 @@ NOT_COLUMNS = {"type", "attachments", "linked_files"}
 def sync_all(on_progress: Callable[[str], None] = lambda step: None) -> dict[str, Any]:
     """Canvas -> sync.db -> parsed.db -> brief.db. Returns the changelog."""
     log = run_sync(on_progress=on_progress)
-    on_progress("reading PDFs")
-    log["pdfs"] = run_parse()
+    on_progress("comparing PDFs")
+    log["pdfs"] = run_parse(on_progress=on_progress)
     build_brief()
     return log
 
@@ -73,7 +73,7 @@ def run_sync(
     }
     on_progress("finding your classes")
     for course in sync_courses(conn, client):
-        on_progress(course["official_name"])
+        on_progress(f"checking {course['official_name']} for changes")
         _sync_course(conn, client, course, started, lookback_days, log)
     with conn:
         db.delete_unused_files(conn)

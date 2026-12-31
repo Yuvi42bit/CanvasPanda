@@ -191,6 +191,20 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.parse_log["parsed"], ["worksheet.pdf"])
         self.assertEqual(db.get_flags(self.parsed, "assignment_10")["note"], "part 1")
 
+    def test_everything_is_compared_before_anything_is_parsed(self):
+        self.sync()
+        self.linked["updated_at"] = ago(0)
+        self.blobs["/files/50/download"] = pdf("New version")
+        self.hits.clear()
+        with mock.patch("canvaspanda.parse.parse_pdf") as parse_pdf:
+            log = sync.run_sync(self.conn, self.client, 60)
+            parse_pdf.assert_not_called()
+        self.assertEqual([e["id"] for e in log["updated"]], ["assignment_10"])
+        self.assertEqual([h for h in self.hits if h.endswith("/download")], ["/files/50/download"])
+        with mock.patch("canvaspanda.parse.parse_pdf", wraps=parse.parse_pdf) as parse_pdf:
+            parse.run_parse(self.conn, self.parsed)
+            self.assertEqual(parse_pdf.call_count, 1)
+
     def test_replaced_pdf(self):
         self.sync()
         # Re-uploaded but identical: downloaded, not re-parsed, not reported.
