@@ -3,14 +3,16 @@
 import io
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from rich.console import Console
+from textual import events
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from canvaspanda import api, brain, cli, config, keys, models, ui, updater
+from canvaspanda import api, brain, chat, cli, config, keys, models, ui, updater
 from canvaspanda.brain import DEFAULT_MODEL, BrainError
 
 LOG = {"added": [], "updated": [], "removed": [], "unchanged_count": 1, "errors": [],
@@ -47,7 +49,7 @@ class AppTest(unittest.TestCase):
             (config, "DATA_DIR", Path(folder.name)), (keys, "ask", ask), (models, "ask", ask),
             (keys, "check_api_key", self.key_check), (keys, "get_balance", self.balance),
             (api.CanvasClient, "get", get), (keys.webbrowser, "open", self.browser),
-            (ui, "console", screen), (cli, "console", screen),
+            (ui, "console", screen),
         ):
             patcher = mock.patch.object(target, name, new)
             patcher.start()
@@ -115,38 +117,160 @@ class KeysTest(AppTest):
         self.assertEqual(self.saved(), ("https://x.edu", "good", "good-key"))
 
 
-class ChatTest(AppTest):
+class ConsoleTest(AppTest):
+    def setUp(self):
+        super().setUp()
+        self.console = cli.Console()
+        self.console.agent = self.agent = mock.Mock()
+        self.console._read_last_synced = lambda: None
+
+    def drawn(self):
+        events = []
+        while not self.console.events.empty():
+            events.append(self.console.events.get())
+        return events
+
     def test_expired_token_is_replaced_and_sync_retried(self):
         self.link(token="expired")
         self.typed = ["good"]
-        agent = mock.Mock()
         with mock.patch.object(cli, "sync_all", side_effect=[api.CanvasError("no", 401), LOG]):
-            cli.sync(agent)
+            self.console.sync()
         self.assertEqual(self.asked, ["Paste your token"])
         self.assertEqual(config.get("CANVAS_API_TOKEN"), "good")
-        self.assertIs(agent.sync_log, LOG)
+        self.assertIs(self.agent.sync_log, LOG)
 
     def test_other_sync_failures_ask_nothing(self):
         for failure in (api.CanvasError("down", 503), api.CanvasError("offline")):
             with mock.patch.object(cli, "sync_all", side_effect=failure):
-                cli.sync(mock.Mock())
+                self.console.sync()
         self.assertEqual(self.asked, [])
 
     def test_giving_up_on_a_new_token_keeps_the_app_open(self):
         self.link(token="expired")
         self.typed = [KeyboardInterrupt]
         with mock.patch.object(cli, "sync_all", side_effect=api.CanvasError("no", 401)):
-            cli.sync(mock.Mock())
+            self.console.sync()
         self.assertEqual(config.get("CANVAS_API_TOKEN"), "expired")
 
     def test_key_dying_mid_chat_is_replaced_and_question_retried(self):
         self.link(key="expired")
         self.typed = ["good-key"]
-        agent = mock.Mock()
-        agent.chat.side_effect = [BrainError("no", 401), {"reply": "hi"}]
-        cli.answer(agent, "hello")
-        self.assertEqual(agent.use_brain.call_args.args[0].api_key, "good-key")
-        self.assertEqual(agent.chat.call_args.args[0], "hello")
+        self.agent.chat.side_effect = [BrainError("no", 401), {"reply": "hi"}]
+        self.console.answer("hello")
+        self.assertEqual(self.agent.use_brain.call_args.args[0].api_key, "good-key")
+        self.assertEqual(self.agent.chat.call_args.args[0], "hello")
+
+    def test_thinking_and_tools_are_shown_in_order(self):
+        def chat(text, on_tool, on_message):
+            on_message({"reasoning": "Hm.", "content": "Let me look.", "tool_calls": [1]})
+            on_tool("search_items", {"total_matches": 2})
+            on_message({"reasoning": None, "content": "Essay."})
+            return {"reply": "Essay."}
+
+        self.agent.chat = chat
+        self.console.message("due?")
+        self.assertEqual([(what, args[0]) for what, args in self.drawn()], [
+            ("user", "due?"), ("thought", "Hm."), ("thought", "Let me look."),
+            ("tool", "Search: 2 found"), ("reply", "Essay.")])
+
+    def test_stop_ends_the_job_and_the_next_one_runs(self):
+        def chat(text, on_tool, on_message):
+            if text == "slow":
+                self.assertTrue(self.console.stop())
+            on_message({"content": "x"})
+            return {"reply": "ok"}
+
+        self.agent.chat = chat
+        with ui.shown_by(self.console):
+            self.console.do(lambda: self.console.answer("slow"))
+            self.assertEqual(self.drawn()[-1], ("note", ("Stopped", [])))
+            self.console.do(lambda: self.console.answer("fast"))
+        self.assertEqual(self.drawn()[-1][1][0], "ok")
+        self.assertFalse(self.console.stop())
+
+
+class WindowTest(unittest.IsolatedAsyncioTestCase):
+    """The real window, without a terminal."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patcher = mock.patch.object(config, "DATA_DIR", Path(folder.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.console = cli.Console()
+        self.app = chat.ChatApp(self.console)
+
+    async def wait(self, pilot, done):
+        for _ in range(100):
+            await pilot.pause(0.02)
+            if done():
+                return
+        self.fail("timed out")
+
+    async def test_click_shows_and_hides_the_thinking(self):
+        async with self.app.run_test(size=(90, 30)) as pilot:
+            self.console.show("user", "due?")
+            self.console.show("thought", "Hm [bold]")
+            self.console.show("tool", "Search: 1 found")
+            await self.wait(pilot, lambda: self.app.answer and self.app.answer.count == 1)
+            answer = self.app.answer
+            self.assertTrue(answer.steps.display)  # while it works
+            self.console.show("reply", "**Essay**", "1 s")
+            await self.wait(pilot, lambda: self.app.answer is None)
+            self.assertFalse(answer.steps.display)
+            await pilot.click(answer.name_line)
+            self.assertTrue(answer.steps.display)
+            await pilot.click(answer.name_line)
+            self.assertFalse(answer.steps.display)
+
+    async def test_opened_long_thinking_keeps_its_title_in_view(self):
+        async with self.app.run_test(size=(90, 30)) as pilot:
+            self.console.show("thought", "line\n" * 200)
+            self.console.show("reply", "Hi", "1 s")
+            await self.wait(pilot, lambda: self.app.query(chat.Answer)
+                            and self.app.answer is None)
+            await pilot.pause()
+            name = self.app.query_one(chat.Name)
+            await pilot.click(name)
+            await pilot.pause(0.2)
+            self.assertTrue(self.app.chat.region.contains_region(name.region))
+
+    async def test_secret_question_then_draft_comes_back(self):
+        async with self.app.run_test(size=(90, 30)) as pilot:
+            await pilot.press("h", "i")
+            answers = []
+            asking = threading.Thread(target=lambda: answers.append(
+                self.console.ask("Key", "Why", "Paste", "", True)))
+            asking.start()
+            await self.wait(pilot, lambda: self.app.question)
+            self.assertTrue(self.app.box.password)
+            self.app.post_message(events.Paste("sk-or\n"))
+            await self.wait(pilot, lambda: self.app.box.value)
+            await pilot.press("enter")
+            await self.wait(pilot, lambda: answers)
+            asking.join()
+            self.assertEqual(answers, ["sk-or"])
+            self.assertEqual((self.app.box.value, self.app.box.password), ("hi", False))
+            self.assertEqual(self.app.sent, [])  # Up must not bring a key back
+            self.assertEqual(len(self.app.query(chat.Entry)), 0)
+
+    async def test_escape_cancels_a_question(self):
+        async with self.app.run_test() as pilot:
+            answers = []
+
+            def ask():
+                try:
+                    self.console.ask("Key", "Why", "Paste", "", True)
+                except KeyboardInterrupt:
+                    answers.append("cancelled")
+
+            asking = threading.Thread(target=ask)
+            asking.start()
+            await self.wait(pilot, lambda: self.app.question)
+            await pilot.press("escape")
+            await self.wait(pilot, lambda: answers)
+            asking.join()
 
 
 def model(model_id, tools=True, context=200_000):
@@ -168,12 +292,13 @@ class ModelTest(AppTest):
         self.addCleanup(patcher.stop)
 
     def test_choose_in_chat_and_go_back(self):
-        agent = mock.Mock()
+        console = cli.Console()
+        console.agent = agent = mock.Mock()
         self.typed = ["acme/toolless", "smart 2", "y"]
-        cli.run_command(agent, "/model")
+        console.command("/model")
         self.assertEqual(agent.use_brain.call_args.args[0].model, "acme/smart-2")
         self.assertEqual(brain.current_model(), "acme/smart-2")
-        cli.run_command(agent, "/model default")
+        console.command("/model default")
         self.assertEqual(agent.use_brain.call_args.args[0].model, DEFAULT_MODEL)
 
     def test_enter_keeps_it(self):

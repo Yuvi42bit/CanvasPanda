@@ -16,12 +16,20 @@ LOW_BALANCE = 0.25  # dollars
 EXPIRED = "It may have expired or been deleted."
 
 
+def is_set_up() -> bool:
+    return _has_canvas() and bool(config.get_api_key())
+
+
+def _has_canvas() -> bool:
+    return bool(config.get("CANVAS_BASE_URL") and config.get("CANVAS_API_TOKEN"))
+
+
 def ensure_linked() -> None:
     """Ask for whatever is missing or no longer valid.
 
     An expired Canvas token is noticed by the sync that follows.
     """
-    if not (config.get("CANVAS_BASE_URL") and config.get("CANVAS_API_TOKEN")):
+    if not _has_canvas():
         link_canvas("CanvasPanda needs an access token to read your classes.",
                     config.get("CANVAS_BASE_URL"))
     key = config.get_api_key()

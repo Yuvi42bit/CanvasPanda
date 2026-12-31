@@ -288,8 +288,13 @@ class Agent:
     def chat(
         self, message: str,
         on_tool: Callable[[str, dict[str, Any]], None] = lambda name, result: None,
+        on_message: Callable[[dict[str, Any]], None] = lambda message: None,
     ) -> dict[str, Any]:
-        """Answer one message. Returns the reply and the names of the tools used."""
+        """Answer one message. Returns the reply and the names of the tools used.
+
+        `on_message` gets each message from the model, with its reasoning, before
+        its tools run. Raising from it stops the turn and leaves history as it was.
+        """
         with self._lock, closing(db.connect_parsed()) as conn:
             # Only saved once the turn succeeds, so a failure leaves history intact.
             system = {"role": "system", "content": system_prompt(conn, self.sync_log)}
@@ -300,6 +305,7 @@ class Agent:
                     [system, *self.history, *turn], TOOL_SPECS,
                     "auto" if round_no < MAX_TOOL_ROUNDS else "none",
                 )
+                on_message(answer)
                 calls = answer.get("tool_calls") or []
                 turn.append(answer)
                 if not calls or round_no == MAX_TOOL_ROUNDS:

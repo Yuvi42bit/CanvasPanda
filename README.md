@@ -42,6 +42,9 @@ If either one expires or stops working, CanvasPanda asks for a new one.
 | `/key` | show or change your Canvas token and OpenRouter key |
 | `/exit` | quit |
 
+Click **CanvasPanda** above an answer to show or hide its thinking. Press Esc to stop
+it, and select text with the mouse and press Ctrl+C to copy it.
+
 ## Your data
 
 Everything is in `.canvaspanda` in your home folder. Don't share it: it holds your

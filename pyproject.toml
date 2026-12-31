@@ -16,6 +16,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "requests>=2.31",
     "rich>=13.7",
+    "textual>=8,<9",
     "tzdata; sys_platform == 'win32'",
 ]
 

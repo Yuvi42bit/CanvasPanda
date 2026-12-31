@@ -1,193 +1,47 @@
-"""The terminal app: first-time setup, sync on open, then chat."""
+"""What the app does: setup, sync on open, then answering messages and commands.
+
+chat.py draws the window. The work happens here on a second thread, one job at a
+time, so the window stays responsive.
+"""
 
 from __future__ import annotations
 
-import re
-from contextlib import closing
-from typing import Any, Callable
+import queue
+import threading
+import time
+from contextlib import closing, contextmanager
+from typing import Any, Callable, Iterator
 
-from prompt_toolkit.application import Application
-from prompt_toolkit.history import InMemoryHistory
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import (
-    FormattedTextControl, HSplit, Layout, VerticalAlign, Window,
-)
-from prompt_toolkit.styles import Style
-from prompt_toolkit.widgets import TextArea
-from rich.console import Group
-from rich.markdown import Markdown
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
-
-from . import __version__, api, config, db
+from . import __version__, api, config, db, ui
 from .agent import Agent
 from .brain import Brain, BrainError, current_model
 from .brief import build_brief, local_time
-from .keys import EXPIRED, ensure_linked, key_command, link_canvas, link_openrouter
+from .chat import ChatApp
+from .keys import EXPIRED, ensure_linked, is_set_up, key_command, link_canvas, link_openrouter
 from .models import model_command
 from .sync import sync_all
-from .ui import ACCENT, DIM, bullet, clean, console, flashing, say
+from .ui import bullet, clean, flashing
 
-WIDE = 76
 MAX_CHANGES_SHOWN = 8
 
-COMMANDS = {
-    "/sync": "check Canvas for anything new",
-    "/notes": "show what is marked done and every note",
-    "/clear": "start a new conversation",
-    "/model": "choose the AI model (/model default: the standard one)",
-    "/key": "show or change your Canvas token and OpenRouter key",
-    "/help": "show this list",
-    "/exit": "quit",
-}
+HELP = [
+    ("/sync", "check Canvas for anything new"),
+    ("/notes", "show what is marked done and every note"),
+    ("/clear", "start a new conversation"),
+    ("/model", "choose the AI model (/model default: the standard one)"),
+    ("/key", "show or change your Canvas token and OpenRouter key"),
+    ("/exit", "quit"),
+    ("Esc", "stop what CanvasPanda is doing"),
+    ("Up, Down", "messages you sent before"),
+    ("Ctrl+C", "copy the selected text, or quit"),
+]
+EXAMPLES = ["What homework do I have?", "What's new since last time?", "I finished part 1 of the essay"]
 TOOL_LABELS = {
     "search_items": "Search",
     "get_upcoming_work": "Upcoming work",
     "read_items": "Read",
     "update_bot_flags": "Update notes",
 }
-
-# --- drawing -----------------------------------------------------------------
-
-# W white, K black, E eye shine. Each character is one pixel.
-PANDA = """\
-.KKK......KKK.
-KKKKWWWWWWKKKK
-KKWWWWWWWWWWKK
-.WWWWWWWWWWWW.
-.WWKKWWWWKKWW.
-WWKEKWWWWKEKWW
-WWKKWWKKWWKKWW
-.WWWWWKKWWWWW.
-..WWWWWWWWWW..
-....WWWWWW...."""
-PIXELS = {"W": "#ffffff", "K": "#4a4a4a", "E": "#ffffff"}
-
-
-def panda() -> Text:
-    """The panda in half blocks, two pixels per character cell."""
-    rows = PANDA.splitlines()
-    art = Text()
-    for top_row, bottom_row in zip(rows[::2], rows[1::2]):
-        for top, bottom in zip(top_row, bottom_row):
-            a, b = PIXELS.get(top), PIXELS.get(bottom)
-            if a and b:
-                art.append("▀", f"{a} on {b}")
-            elif a or b:
-                art.append("▀" if a else "▄", a or b)
-            else:
-                art.append(" ")
-        art.append("\n")
-    art.right_crop(1)  # the last newline; rstrip would push the last row off center
-    return art
-
-
-def welcome() -> None:
-    name = config.get("STUDENT_NAME")
-    left = Group(
-        Text(f"Welcome back, {clean(name)}!" if name else "Welcome!", f"bold {ACCENT}",
-             justify="center"),
-        Text(),
-        _centered(panda()),
-        Text(),
-        Text(current_model().split("/")[-1], DIM, justify="center"),
-    )
-    body: Any = left
-    if console.width >= WIDE:
-        right = Text()
-        right.append("Try asking\n", f"bold {ACCENT}")
-        right.append("What homework do I have?\nWhat's new since last time?\n"
-                     "I finished part 1 of the essay\n")
-        right.append("─" * 32 + "\n", DIM)
-        right.append("Commands\n", f"bold {ACCENT}")
-        right.append("/sync   /notes   /model   /key   /help")
-        body = Table.grid(expand=True, padding=(0, 2))
-        body.add_column(ratio=1)
-        body.add_column(ratio=1)
-        body.add_row(left, right)
-    console.print()
-    console.print(Panel(body, title=f"[bold]CanvasPanda[/bold] [{DIM}]v{__version__}[/]",
-                        title_align="left", border_style=ACCENT, padding=(1, 2)))
-
-
-def _centered(art: Text) -> Table:
-    grid = Table.grid(expand=True)
-    grid.add_column(justify="center")
-    grid.add_row(art)
-    return grid
-
-
-# --- sync --------------------------------------------------------------------
-
-def sync(agent: Agent) -> None:
-    """Sync with a flashing status, asking for a new token if Canvas refuses it.
-
-    On any other failure the saved data stays usable.
-    """
-    while True:
-        try:
-            with flashing("Syncing") as flash:
-                def progress(step: str) -> None:
-                    flash.step = step
-
-                log = sync_all(progress)
-            break
-        except api.CanvasError as exc:
-            if exc.status != 401:
-                bullet("Couldn't sync", f"{exc}. Using what was saved last time.")
-                return
-        except KeyboardInterrupt:
-            bullet("Sync stopped", "Type /sync to finish it.")
-            return
-        try:
-            link_canvas(f"Your Canvas token no longer works. {EXPIRED}",
-                        config.get("CANVAS_BASE_URL"))
-        except (KeyboardInterrupt, EOFError):
-            bullet("Not synced", "Using what was saved last time. Type /sync to try again.")
-            return
-    agent.sync_log = log
-
-    counts = [f"{len(log[word])} {word}" for word in ("added", "updated", "removed") if log[word]]
-    counts.append(f"{log['unchanged_count']} unchanged")
-    if log["pdfs"]["parsed"]:
-        counts.append(f"{len(log['pdfs']['parsed'])} PDFs read")
-    bullet("Synced", ", ".join(counts))
-    changes = [(sign, e) for sign, word in (("+", "added"), ("~", "updated"), ("-", "removed"))
-               for e in log[word]]
-    for sign, entry in changes[:MAX_CHANGES_SHOWN]:
-        say(f"    {sign} {clean(entry['name'])} · {clean(entry['course'])}", DIM)
-    if len(changes) > MAX_CHANGES_SHOWN:
-        say(f"    and {len(changes) - MAX_CHANGES_SHOWN} more", DIM)
-    problems = [f"{e['item']}: {e['error']}" for e in log["errors"]]
-    problems += [f"{e['file']}: {e['error']}" for e in log["pdfs"]["errors"]]
-    for problem in problems[:MAX_CHANGES_SHOWN]:
-        say(f"    ! {clean(problem)}", "yellow")
-    if len(problems) > MAX_CHANGES_SHOWN:
-        say(f"    ! and {len(problems) - MAX_CHANGES_SHOWN} more problems", "yellow")
-
-
-# --- chat --------------------------------------------------------------------
-
-def show_notes() -> None:
-    """sqlbot.db, leaving out entries nobody has touched."""
-    with closing(db.connect_parsed()) as conn:
-        items = db.list_items(conn)
-    for title, kind in (("Assignments", "assignment"), ("Announcements", "announcement")):
-        bullet(title)
-        rows = [i for i in items if i["type"] == kind and any(i["bot_flags"].values())]
-        for item in rows:
-            flags = item["bot_flags"]
-            extras = [flags["priority"] and f"{flags['priority']} priority", *flags["tags"]]
-            line = Text(f"  {'[x]' if flags['done'] else '[ ]'} {clean(item['name'])}")
-            line.append(f" · {clean(item['course'])}", DIM)
-            if any(extras):
-                line.append(f" · {clean(', '.join(e for e in extras if e))}", DIM)
-            console.print(line)
-            for note in filter(None, flags["note"].splitlines()):
-                say(f"      {clean(note)}", DIM)
-        if not rows:
-            say("  └ nothing yet", DIM)
 
 
 def _tool_detail(name: str, result: dict[str, Any]) -> str:
@@ -212,140 +66,276 @@ def _tool_detail(name: str, result: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
-def answer(agent: Agent, message: str) -> None:
-    try:
-        with flashing("Thinking"):
-            def on_tool(name: str, result: dict[str, Any]) -> None:
-                bullet(TOOL_LABELS.get(name, clean(name)), clean(_tool_detail(name, result)))
+def duration(seconds: float) -> str:
+    """8.4 -> "8.4 s", 83 -> "1 min 23 s"."""
+    if seconds < 59.95:
+        return f"{seconds:.1f} s"
+    minutes, seconds = divmod(round(seconds), 60)
+    return f"{minutes} min {seconds} s"
 
-            reply = agent.chat(message, on_tool)["reply"]
-    except BrainError as exc:
-        if exc.status != 401:
-            bullet("The bot couldn't answer", clean(str(exc)))
-            return
+
+class Console:
+    """The chat: what to show, and what to do with what is typed.
+
+    Everything below `work` runs on the worker thread, and stops with a
+    KeyboardInterrupt when the user presses Esc.
+    """
+
+    def __init__(self) -> None:
+        self.events: queue.Queue = queue.Queue()  # (what, arguments): still to be drawn
+        self.jobs: queue.Queue = queue.Queue()
+        self.running = True
+        self.working = False
+        self.stopping = threading.Event()
+        self.flash: ui.Flash | None = None  # what the line above the box says
+        self.agent: Agent = None  # type: ignore[assignment]  # made by open()
+        self.last_synced = ""
+
+    def run(self) -> None:
+        """Show the chat until the user leaves."""
+        self.jobs.put(self.open)
+        threading.Thread(target=self.work, daemon=True).start()
+        with ui.shown_by(self):
+            ChatApp(self).run()
+        self.running = False
+
+    # --- what the window asks for ---
+
+    def about(self) -> tuple[str, str, str]:
+        name = config.get("STUDENT_NAME")
+        return (f"Welcome back, {clean(name)}!" if name else "Welcome!",
+                current_model().split("/")[-1], self.last_synced)
+
+    def status(self) -> str:
+        flash = self.flash
+        if not self.working or flash is None:
+            return ""
+        if self.stopping.is_set():
+            return "Stopping"
+        waiting = self.jobs.qsize()
+        return "  ".join(part for part in (
+            flash.title, clean(flash.step), f"{time.monotonic() - flash.started:.0f} s",
+            f"({waiting} waiting)" if waiting else "") if part)
+
+    def submit(self, text: str) -> None:
+        if text.lower() in ("/exit", "/quit", "exit", "quit"):
+            self.running = False
+        elif text.startswith("/"):
+            self.jobs.put(lambda: self.command(text))
+        else:
+            self.jobs.put(lambda: self.message(text))
+
+    def stop(self) -> bool:
+        """Stop the current job. Returns False if there was none."""
+        if self.working:
+            self.stopping.set()
+        return self.working
+
+    # --- what ui.py needs to show messages and questions here ---
+
+    def show(self, what: str, *args: Any) -> None:
+        self.events.put((what, args))
+
+    def note(self, title: str, lines: list[tuple[str, str]]) -> None:
+        self.show("note", title, lines)
+
+    def ask(self, title: str, text: str, prompt: str, error: str, secret: bool) -> str:
+        answers: queue.Queue = queue.Queue()
+        self.show("question", title, text, prompt, error, secret, answers)
+        answer = answers.get()
+        if answer is None:
+            raise KeyboardInterrupt
+        return answer
+
+    @contextmanager
+    def flashing(self, title: str) -> Iterator[ui.Flash]:
+        before, self.flash = self.flash, ui.Flash(title)
         try:
-            link_openrouter(f"Your OpenRouter key no longer works. {EXPIRED}")
-        except (KeyboardInterrupt, EOFError):
+            yield self.flash
+        finally:
+            self.flash = before
+
+    # --- jobs ---
+
+    def work(self) -> None:
+        while True:
+            self.do(self.jobs.get())
+
+    def do(self, job: Callable[[], None]) -> None:
+        self.stopping.clear()
+        self.working = True
+        self.show("started")
+        try:
+            job()
+        except KeyboardInterrupt:
             bullet("Stopped")
+        except Exception as exc:  # keep the window alive
+            bullet("Something went wrong", f"{type(exc).__name__}: {exc}")
+        finally:
+            self.working = False
+
+    def check_stop(self) -> None:
+        if self.stopping.is_set():
+            raise KeyboardInterrupt
+
+    def open(self) -> None:
+        """What happens each time the app opens."""
+        self.agent = Agent()
+        build_brief()
+        self._read_last_synced()
+        try:
+            ensure_linked()
+        except KeyboardInterrupt:
+            bullet("Setup isn't finished", "Type /key to continue.")
+        self.agent.use_brain(Brain())
+        self.sync()
+
+    def _read_last_synced(self) -> None:
+        with closing(db.connect_parsed()) as conn:
+            last = conn.execute("SELECT max(last_synced_at) FROM sync_state").fetchone()[0]
+        self.last_synced = f"synced {local_time(last)}" if last else "not synced yet"
+
+    def sync(self) -> None:
+        """Sync, asking for a new token if Canvas refuses it.
+
+        On any other failure the saved data stays usable.
+        """
+        while True:
+            try:
+                with flashing("Syncing") as flash:
+                    def progress(step: str) -> None:
+                        self.check_stop()
+                        flash.step = step
+
+                    log = sync_all(progress)
+                break
+            except api.CanvasError as exc:
+                if exc.status != 401:
+                    bullet("Couldn't sync", f"{exc}. Using what was saved last time.")
+                    return
+            except KeyboardInterrupt:
+                bullet("Sync stopped", "Type /sync to finish it.")
+                return
+            try:
+                link_canvas(f"Your Canvas token no longer works. {EXPIRED}",
+                            config.get("CANVAS_BASE_URL"))
+            except KeyboardInterrupt:
+                bullet("Not synced", "Using what was saved last time. Type /sync to try again.")
+                return
+        self.agent.sync_log = log
+        self._read_last_synced()
+        self._show_sync(log)
+
+    def _show_sync(self, log: dict[str, Any]) -> None:
+        counts = [f"{len(log[w])} {w}" for w in ("added", "updated", "removed") if log[w]]
+        counts.append(f"{log['unchanged_count']} unchanged")
+        if log["pdfs"]["parsed"]:
+            counts.append(f"{len(log['pdfs']['parsed'])} PDFs read")
+        lines = [(", ".join(counts), "detail")]
+        changes = [f"{sign} {clean(e['name'])} · {clean(e['course'])}"
+                   for sign, w in (("+", "added"), ("~", "updated"), ("-", "removed"))
+                   for e in log[w]]
+        problems = [f"{e['item']}: {e['error']}" for e in log["errors"]]
+        problems += [f"{e['file']}: {e['error']}" for e in log["pdfs"]["errors"]]
+        for found, css in ((changes, "dim"), ([f"! {clean(p)}" for p in problems], "problem")):
+            lines += [(line, css) for line in found[:MAX_CHANGES_SHOWN]]
+            if len(found) > MAX_CHANGES_SHOWN:
+                lines.append((f"and {len(found) - MAX_CHANGES_SHOWN} more", css))
+        self.note("Synced", lines)
+
+    def message(self, text: str) -> None:
+        self.show("user", text)
+        self.answer(text)
+
+    def answer(self, text: str) -> None:
+        started = time.monotonic()
+
+        def on_message(message: dict[str, Any]) -> None:
+            self.check_stop()
+            thoughts = [message.get("reasoning")]
+            if message.get("tool_calls"):  # it goes on working, so this isn't the answer
+                thoughts.append(message.get("content"))
+            for thought in thoughts:
+                if isinstance(thought, str) and thought.strip():
+                    self.show("thought", thought.strip())
+
+        def on_tool(name: str, result: dict[str, Any]) -> None:
+            detail = clean(_tool_detail(name, result))
+            self.show("tool", f"{TOOL_LABELS.get(name, clean(name))}: {detail}")
+
+        try:
+            with flashing("Thinking"):
+                reply = self.agent.chat(text, on_tool, on_message)["reply"]
+        except BrainError as exc:
+            if exc.status != 401:
+                bullet("The bot couldn't answer", str(exc))
+                return
+            link_openrouter(f"Your OpenRouter key no longer works. {EXPIRED}")
+            self.agent.use_brain(Brain())
+            self.answer(text)
             return
-        agent.use_brain(Brain())
-        answer(agent, message)
-        return
-    except KeyboardInterrupt:
-        bullet("Stopped")
-        return
-    reply = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", reply)
-    grid = Table.grid(padding=(0, 1))
-    grid.add_row(Text("●", ACCENT), Markdown(reply))
-    console.print()
-    console.print(grid)
+        self.show("reply", reply, duration(time.monotonic() - started))
 
+    def command(self, text: str) -> None:
+        command, _, argument = text.partition(" ")
+        command, argument = command.lower(), argument.strip()
+        if command == "/sync":
+            self.sync()
+        elif command == "/notes":
+            self.show_notes()
+        elif command == "/clear":
+            self.agent.reset()
+            self.show("cleared")
+            bullet("New conversation")
+        elif command == "/model":
+            try:
+                if model_command(argument):
+                    self.agent.use_brain(Brain())
+            except KeyboardInterrupt:
+                bullet("Model not changed", current_model())
+        elif command == "/key":
+            before = config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN")
+            try:
+                key_command()
+            except KeyboardInterrupt:
+                bullet("Stopped", "Anything not confirmed above is unchanged.")
+            self.agent.use_brain(Brain())
+            if before != (config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN")):
+                self.sync()
+        else:
+            if command != "/help":
+                bullet(f"No command called {clean(command)}")
+            self.note("Try asking", [(line, "detail") for line in EXAMPLES])
+            self.note("Commands", [(f"{name:<10}{what}", "detail") for name, what in HELP])
 
-def _status() -> str:
-    with closing(db.connect_parsed()) as conn:
-        last = conn.execute("SELECT max(last_synced_at) FROM sync_state").fetchone()[0]
-    return f"synced {local_time(last)}" if last else "not synced yet"
-
-
-def _input_box() -> Callable[[], str]:
-    """An input line between two rules, with a hint underneath."""
-    hint = ""
-    keys = KeyBindings()
-
-    @keys.add("enter")
-    def _(event: Any) -> None:
-        box.buffer.append_to_history()
-        event.app.exit(result=box.text)
-
-    @keys.add("c-c")
-    @keys.add("c-d")
-    def _(event: Any) -> None:
-        event.app.exit(exception=EOFError)
-
-    # Multi-line, so long questions wrap and pasted ones keep their line breaks.
-    box = TextArea(prompt=[("class:mark", "> ")], history=InMemoryHistory(),
-                   dont_extend_height=True)
-    app: Application = Application(
-        layout=Layout(HSplit([
-            Window(char="─", height=1, style="class:dim"),
-            box,
-            Window(char="─", height=1, style="class:dim"),
-            Window(FormattedTextControl(lambda: hint), height=1, style="class:dim"),
-        ], align=VerticalAlign.TOP)),
-        key_bindings=keys,
-        style=Style.from_dict({"dim": "ansibrightblack", "mark": "ansiwhite bold"}),
-        erase_when_done=True,
-    )
-
-    def ask() -> str:
-        nonlocal hint
-        hint = f"  /help for commands · {_status()}"
-        box.text = ""
-        text = app.run().strip()
-        if text:
-            console.print(Text(f"> {text}", DIM))
-        return text
-
-    return ask
-
-
-def run_command(agent: Agent, text: str) -> None:
-    command, _, argument = text.partition(" ")
-    command, argument = command.lower(), argument.strip()
-    if command == "/sync":
-        sync(agent)
-    elif command == "/notes":
-        show_notes()
-    elif command == "/clear":
-        agent.reset()
-        bullet("New conversation")
-    elif command == "/model":
-        try:
-            if model_command(argument):
-                agent.use_brain(Brain())
-        except (KeyboardInterrupt, EOFError):
-            bullet("Model not changed", current_model())
-    elif command == "/key":
-        before = config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN")
-        try:
-            key_command()
-        except (KeyboardInterrupt, EOFError):
-            bullet("Stopped", "Anything not confirmed above is unchanged.")
-        agent.use_brain(Brain())
-        if before != (config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN")):
-            sync(agent)
-    else:
-        if command != "/help":
-            say(f"No command called {clean(command)}", "red")
-        for name, description in COMMANDS.items():
-            console.print(Text.assemble((f"  {name:<8}", ACCENT), (description, DIM)))
+    def show_notes(self) -> None:
+        """sqlbot.db, leaving out entries nobody has touched."""
+        with closing(db.connect_parsed()) as conn:
+            items = db.list_items(conn)
+        for title, kind in (("Assignments", "assignment"), ("Announcements", "announcement")):
+            lines = []
+            for item in items:
+                flags = item["bot_flags"]
+                if item["type"] != kind or not any(flags.values()):
+                    continue
+                parts = [item["name"], item["course"],
+                         flags["priority"] and f"{flags['priority']} priority", *flags["tags"]]
+                mark = "[x] " if flags["done"] else "[ ] "
+                lines.append((mark + " · ".join(clean(p) for p in parts if p), "detail"))
+                lines += [(f"    {clean(n)}", "dim") for n in flags["note"].splitlines() if n]
+            self.note(title, lines or [("nothing yet", "dim")])
 
 
 def main() -> int:
     """Run the app. __main__.py handles commands like `canvaspanda update`."""
-    welcome()
-    console.print()
-    try:
-        ensure_linked()
-    except (KeyboardInterrupt, EOFError):
-        say("Setup isn't finished. Run canvaspanda to continue.", DIM)
-        return 1
-
-    agent = Agent()
-    build_brief()
-    sync(agent)
-    ask = _input_box()
-    while True:
-        console.print()
+    if not is_set_up():
+        # In the plain terminal, where every way of pasting a key works.
+        ui.console.clear()
+        bullet(f"CanvasPanda {__version__}", "Two things to set up, then you're ready.")
         try:
-            text = ask()
+            ensure_linked()
         except (KeyboardInterrupt, EOFError):
-            break
-        if text in ("/exit", "/quit", "exit", "quit"):
-            break
-        if text.startswith("/"):
-            run_command(agent, text)
-        elif text:
-            answer(agent, text)
-    say("Bye!", DIM)
+            bullet("Setup isn't finished", "Run canvaspanda to continue.")
+            return 1
+    Console().run()
     return 0

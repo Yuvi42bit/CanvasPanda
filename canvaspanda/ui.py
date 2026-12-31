@@ -1,4 +1,7 @@
-"""Drawing in the terminal: messages, the flashing status and questions."""
+"""Messages, the flashing status and questions, for commands like `canvaspanda key`.
+
+They appear in the plain terminal, or in the chat window while it is open.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +9,7 @@ import re
 import textwrap
 import time
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.styles import Style
@@ -18,6 +21,18 @@ ACCENT = "bright_white"
 DIM = "grey58"
 
 console = Console(highlight=False)
+_window: Any = None  # the Console in cli.py, while the chat is open
+
+
+@contextmanager
+def shown_by(window: Any) -> Iterator[None]:
+    """Send everything to the chat window instead of the terminal."""
+    global _window
+    _window = window
+    try:
+        yield
+    finally:
+        _window = None
 
 
 def clean(text: str) -> str:
@@ -25,14 +40,13 @@ def clean(text: str) -> str:
     return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", text).split())
 
 
-def say(text: str, style: str = "") -> None:
-    console.print(Text(text, style))
-
-
 def bullet(title: str, detail: str = "") -> None:
+    if _window:
+        _window.note(clean(title), [(clean(detail), "detail")] if detail else [])
+        return
     console.print(Text.assemble(("● ", ACCENT), (title, f"bold {ACCENT}")))
     if detail:
-        say(f"  └ {detail}", DIM)
+        console.print(Text(f"  └ {detail}", DIM))
 
 
 class Flash:
@@ -54,6 +68,10 @@ class Flash:
 
 @contextmanager
 def flashing(title: str) -> Iterator[Flash]:
+    if _window:
+        with _window.flashing(title) as flash:
+            yield flash
+        return
     flash = Flash(title)
     with Live(flash, console=console, refresh_per_second=8, transient=True):
         yield flash
@@ -66,13 +84,18 @@ _QUESTION_STYLE = Style.from_dict(
 
 def ask(title: str, text: str, label: str, error: str = "", secret: bool = False) -> str:
     """Ask a question. All of it disappears from the screen once it is answered."""
+    if _window:
+        return _unquote(_window.ask(title, text, label, error, secret))
     message = [("class:title", f"● {title}\n"), ("class:text", _wrap(text))]
     if error:
         message.append(("class:error", _wrap(error)))
     message.append(("", f"  {label}: "))
     session: PromptSession = PromptSession(erase_when_done=True, style=_QUESTION_STYLE)
-    answer = session.prompt(message, is_password=secret).strip()
-    return answer.strip("\"'").strip()  # quotes often come along with a paste
+    return _unquote(session.prompt(message, is_password=secret))
+
+
+def _unquote(answer: str) -> str:
+    return answer.strip().strip("\"'").strip()  # quotes often come along with a paste
 
 
 def _wrap(text: str) -> str:
