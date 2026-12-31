@@ -241,7 +241,7 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
             await pilot.press("h", "i")
             answers = []
             asking = threading.Thread(target=lambda: answers.append(
-                self.console.ask("Key", "Why", "Paste", "", True)))
+                self.console.ask("Key", "Why", "Paste", "", True)), daemon=True)
             asking.start()
             await self.wait(pilot, lambda: self.app.question)
             self.assertTrue(self.app.box.password)
@@ -255,6 +255,53 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.app.sent, [])  # Up must not bring a key back
             self.assertEqual(len(self.app.query(chat.Entry)), 0)
 
+    async def test_command_menu(self):
+        sent = self.console.submit = mock.Mock()
+        async with self.app.run_test(size=(90, 30)) as pilot:
+            menu = self.app.menu
+
+            async def types(text):
+                self.app.box.value = text
+                await pilot.pause()
+                return [name for name, _ in menu.matches] if menu.display else None
+
+            self.assertEqual(len(await types("/")), len(cli.COMMANDS))
+            self.assertLess(menu.region.y, self.app.box.region.y)
+            self.assertEqual(await types("/cl"), ["/classes", "/classes forget ", "/clear"])
+            for text in ("/clear it", "/zzz", "hello /cl", ""):
+                self.assertIsNone(await types(text))
+
+            await types("/MO")
+            await pilot.press("down", "enter")
+            sent.assert_called_once_with("/model default")
+            self.assertEqual((self.app.box.value, menu.display), ("", False))
+
+            await types("/cl")
+            await pilot.press("up", "tab")  # wraps to the last one, and only fills it in
+            await pilot.pause()
+            self.assertEqual(self.app.box.value, "/clear")
+            await types("/classes f")
+            await pilot.press("enter", "3", "enter")
+            self.assertEqual(sent.call_args.args, ("/classes forget 3",))
+
+            await types("/no")
+            await pilot.click(menu, offset=(6, 0))
+            self.assertEqual(sent.call_args.args, ("/notes",))
+            await types("not a command")
+            await pilot.press("enter")
+
+            await pilot.press("up", "up", "up")  # past old commands, without the menu
+            await pilot.pause()
+            self.assertEqual((self.app.box.value, menu.display), ("/classes forget 3", False))
+
+    async def test_command_menu_scrolls_in_a_small_window(self):
+        async with self.app.run_test(size=(60, 16)) as pilot:
+            await pilot.press("/", "up")
+            await pilot.pause()
+            self.assertEqual(self.app.menu.region.height, 3)
+            self.assertIn("› /exit", self.app.menu.render().plain)
+            self.assertGreater(self.app.chat.region.height, 0)
+
     async def test_escape_cancels_a_question(self):
         async with self.app.run_test() as pilot:
             answers = []
@@ -265,7 +312,7 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
                 except KeyboardInterrupt:
                     answers.append("cancelled")
 
-            asking = threading.Thread(target=ask)
+            asking = threading.Thread(target=ask, daemon=True)
             asking.start()
             await self.wait(pilot, lambda: self.app.question)
             await pilot.press("escape")

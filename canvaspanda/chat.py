@@ -29,6 +29,7 @@ from . import __version__, clipboard
 BLACK, WHITE, SOFT, GREY, DIM = "#0c0c0c", "#ffffff", "#e4e4e4", "#a8a8a8", "#7c7c7c"
 DOTS = ("●    ", "● ●  ", "● ● ●")
 HINT = "click CanvasPanda to show or hide its thinking  ·  Esc to stop  ·  /help"
+MENU_HINT = "Up and Down to choose  ·  Enter to run  ·  Tab to fill in  ·  Esc to clear"
 PLACEHOLDER = "Message CanvasPanda"
 SHORT = 20  # a window with fewer rows than this has no panda
 
@@ -112,6 +113,50 @@ class Panda(Static):
         self.update(picture)
 
 
+class Menu(Static):
+    """The commands that fit what is typed after a "/", above the box."""
+
+    def __init__(self, commands: list[tuple[str, str]]) -> None:
+        super().__init__(id="menu")
+        self.commands = commands
+        self.matches: list[tuple[str, str]] = []
+        self.chosen = 0
+        self.first = 0  # the first one shown, when they don't all fit
+        self.display = False
+
+    def match(self, typed: str) -> None:
+        """Show what `typed` could become. Nothing fitting hides the menu."""
+        typed = typed.lower()
+        self.matches = [c for c in self.commands if c[0].startswith(typed)] if (
+            typed.startswith("/")) else []
+        self.chosen = self.first = 0
+        self.draw()
+
+    def move(self, direction: int) -> None:
+        self.chosen = (self.chosen + direction) % len(self.matches)
+        self.draw()
+
+    def draw(self) -> None:
+        self.display = bool(self.matches)
+        rows = max(3, self.app.size.height - 14)  # leave some of the chat in view
+        self.first = max(self.chosen - rows + 1, min(self.first, self.chosen))
+        width = max(len(name) for name, _ in self.commands) + 2
+        text = Text(no_wrap=True, overflow="ellipsis")
+        for n, (name, what) in list(enumerate(self.matches))[self.first:self.first + rows]:
+            chosen = n == self.chosen
+            text.append(("› " if chosen else "  ") + name.ljust(width),
+                        f"bold {WHITE}" if chosen else GREY)
+            text.append(what + "\n", SOFT if chosen else DIM)
+        text.right_crop(1)
+        self.update(text)
+
+    async def on_click(self, event: events.Click) -> None:
+        n = self.first + event.y
+        if n < len(self.matches):
+            self.chosen = n
+            await self.app.run_chosen()
+
+
 class Entry(Vertical):
     """One entry in the chat."""
 
@@ -184,8 +229,9 @@ class ChatApp(App):
         Binding("ctrl+q", "leave", priority=True),
         Binding("ctrl+v", "paste", priority=True),
         Binding("escape", "cancel", priority=True),
-        Binding("up", "recall(-1)", priority=True),
-        Binding("down", "recall(1)", priority=True),
+        Binding("up", "up_down(-1)", priority=True),
+        Binding("down", "up_down(1)", priority=True),
+        Binding("tab", "fill_in", priority=True),
         Binding("pageup", "scroll_chat(-1)", priority=True),
         Binding("pagedown", "scroll_chat(1)", priority=True),
     ]
@@ -219,6 +265,7 @@ class ChatApp(App):
              text-style: bold; margin: 0 0 1 0; }}
     MarkdownFence {{ margin: 0 0 1 0; }}
     #status {{ height: 1; padding: 0 3; margin-top: 1; }}
+    #menu {{ height: auto; padding: 0 3; }}
     #frame {{ border: round {GREY}; height: 3; margin: 0 1; padding: 0 1; }}
     #frame Static {{ width: 2; color: {WHITE}; text-style: bold; }}
     #box, #box:focus {{ border: none; height: 1; width: 1fr; padding: 0;
@@ -238,9 +285,11 @@ class ChatApp(App):
         self.question: queue.Queue | None = None  # where the answer to a question goes
         self.question_entry: Entry | None = None
         self.draft = ""                         # typed before a question came up
+        self.menu = Menu(console.commands)
         self.follow = True                      # stay at the newest message
         self.sent: list[str] = []
         self.recalled = 0
+        self.recalled_text = ""                 # Up and Down go on past a command
         self.shown: dict[str, str] = {}         # what the changing lines say now
 
     def compose(self) -> Any:
@@ -249,6 +298,7 @@ class ChatApp(App):
         chat.can_focus = False  # typing always goes to the box
         yield chat
         yield Static(id="status")
+        yield self.menu
         yield Horizontal(Static("›"), Input(placeholder=PLACEHOLDER, id="box"), id="frame")
         yield Static(HINT, id="hint", markup=False)
 
@@ -291,6 +341,8 @@ class ChatApp(App):
             line.append(DOTS[int(time.monotonic() * 2.5) % len(DOTS)] + "  ", WHITE)
             line.append(plain(status), GREY)
         self._set("#status", line)
+        self._set("#hint", Text(MENU_HINT if self.menu.display else HINT,
+                                no_wrap=True, overflow="ellipsis"))
 
         about = Text(no_wrap=True, overflow="ellipsis")
         about.append("CanvasPanda", f"bold {WHITE}").append(f"  {__version__}", DIM)
@@ -396,9 +448,42 @@ class ChatApp(App):
         except OSError:
             pass
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if self.question or event.value == self.recalled_text:
+            self.menu.match("")
+        else:
+            self.recalled_text = ""
+            self.menu.match(event.value)
+
+    def on_resize(self) -> None:
+        if self.menu.display:
+            self.menu.draw()
+
+    def action_fill_in(self) -> None:
+        """Tab: put the chosen command in the box, without running it."""
+        if self.menu.display:
+            self.box.value = self.menu.matches[self.menu.chosen][0]
+            self.box.cursor_position = len(self.box.value)
+
+    async def run_chosen(self) -> None:
+        name = self.menu.matches[self.menu.chosen][0]
+        if name.endswith(" "):  # it needs something typed after it
+            self.action_fill_in()
+        else:
+            await self._send(name)
+
     async def on_input_submitted(self, event: Input.Submitted) -> None:
-        text = event.value.strip()
+        # The menu can be a moment behind when a whole command is pasted.
+        fits = self.menu.display and self.menu.matches[self.menu.chosen][0].startswith(
+            event.value.lower())
+        if fits and not self.question:
+            await self.run_chosen()
+        else:
+            await self._send(event.value.strip())
+
+    async def _send(self, text: str) -> None:
         self.box.value = ""
+        self.menu.match("")
         if self.question:
             await self._close_question(text)
         elif text:
@@ -406,12 +491,15 @@ class ChatApp(App):
             self.recalled = len(self.sent)
             self.bot.submit(text)
 
-    def action_recall(self, direction: int) -> None:
-        """Up and down: messages sent before."""
+    def action_up_down(self, direction: int) -> None:
+        """Up and down: choose a command, or bring back messages sent before."""
+        if self.menu.display:
+            self.menu.move(direction)
+            return
         if self.question or not self.sent:
             return
         self.recalled = max(0, min(self.recalled + direction, len(self.sent)))
-        self.box.value = (self.sent + [""])[self.recalled]
+        self.recalled_text = self.box.value = (self.sent + [""])[self.recalled]
         self.box.cursor_position = len(self.box.value)
 
     async def action_cancel(self) -> None:

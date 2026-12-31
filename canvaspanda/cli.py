@@ -25,14 +25,20 @@ from .ui import bullet, clean, flashing
 
 MAX_CHANGES_SHOWN = 8
 
-HELP = [
+# One that ends in a space needs something typed after it.
+COMMANDS = [
     ("/sync", "check Canvas for anything new"),
     ("/notes", "show what is marked done and every note"),
-    ("/classes", "show what it has learned about each class (/classes forget 3 deletes one)"),
-    ("/clear", "start a new conversation"),
-    ("/model", "choose the AI model (/model default: the standard one)"),
+    ("/classes", "show what it has learned about each class"),
+    ("/classes forget ", "delete one thing it learned, by its number"),
+    ("/model", "choose the AI model"),
+    ("/model default", "go back to the standard AI model"),
     ("/key", "show or change your Canvas token and OpenRouter key"),
+    ("/clear", "start a new conversation"),
+    ("/help", "show every command and key"),
     ("/exit", "quit"),
+]
+KEYS = [
     ("Esc", "stop what CanvasPanda is doing"),
     ("Up, Down", "messages you sent before"),
     ("Ctrl+C", "copy the selected text, or quit"),
@@ -89,6 +95,8 @@ class Console:
     KeyboardInterrupt when the user presses Esc.
     """
 
+    commands = COMMANDS  # what the window suggests after a "/"
+
     def __init__(self) -> None:
         self.events: queue.Queue = queue.Queue()  # (what, arguments): still to be drawn
         self.jobs: queue.Queue = queue.Queue()
@@ -112,7 +120,7 @@ class Console:
 
     def about(self) -> tuple[str, str, str]:
         name = config.get("STUDENT_NAME")
-        activity = "  ·  learning your classes" if self.learning.locked() else ""
+        activity = "  ·  learning" if self.learning.locked() else ""
         return (f"Welcome back, {clean(name)}!" if name else "Welcome!",
                 current_model().split("/")[-1], self.last_synced + activity)
 
@@ -338,7 +346,8 @@ class Console:
             if command != "/help":
                 bullet(f"No command called {clean(command)}")
             self.note("Try asking", [(line, "detail") for line in EXAMPLES])
-            self.note("Commands", [(f"{name:<10}{what}", "detail") for name, what in HELP])
+            self.note("Commands", [(f"{name:<17}{what}", "detail")
+                                   for name, what in COMMANDS + KEYS])
 
     def classes(self, argument: str) -> None:
         """Show every class profile, or delete a fact with "forget 3"."""
