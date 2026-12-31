@@ -24,14 +24,21 @@ REQUEST_TIMEOUT_SECONDS = 120
 
 
 class BrainError(RuntimeError):
-    """Raised when the brain cannot be configured or the API call fails."""
+    """Raised when the brain cannot be configured or the API call fails.
+
+    `status` is OpenRouter's HTTP status; 401 means the key is not valid.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 def load_api_key() -> str:
     """Return the OpenRouter key stored in apikey.txt."""
     key = config.get_api_key()
     if not key:
-        raise BrainError("No OpenRouter key yet; run canvaspanda to add one")
+        raise BrainError("No OpenRouter key yet; run canvaspanda to add one", 401)
     return key
 
 
@@ -43,7 +50,7 @@ def check_api_key(key: str) -> bool:
         )
     except requests.RequestException as exc:
         raise BrainError(f"Could not reach OpenRouter: {type(exc).__name__}") from exc
-    if resp.status_code in (401, 403):
+    if resp.status_code == 401:  # not 403, which can be a school network's filter
         return False
     if not resp.ok:
         raise BrainError(f"OpenRouter returned {resp.status_code}")
@@ -100,7 +107,9 @@ class Brain:
         except requests.RequestException as exc:
             raise BrainError(f"OpenRouter request failed: {exc}") from exc
         if resp.status_code != 200:
-            raise BrainError(f"OpenRouter returned {resp.status_code}: {_reason(resp)}")
+            raise BrainError(
+                f"OpenRouter returned {resp.status_code}: {_reason(resp)}", resp.status_code
+            )
         try:
             message = resp.json()["choices"][0]["message"]
             message["role"]

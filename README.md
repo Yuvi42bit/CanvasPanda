@@ -3,23 +3,29 @@
 A homework assistant for Canvas, in your terminal. It syncs your classes when you
 open it, reads the PDFs your teachers post, and answers questions about them.
 
-## Install (Windows PowerShell)
+## Install
 
-You need [Python 3.11 or newer](https://www.python.org/downloads/). Tick
-**Add python.exe to PATH** in its installer. Then, in this folder:
+**Windows:** open PowerShell and paste
 
-```powershell
-py -m pip install .
-canvaspanda
+```
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Yuvi42bit/CanvasPanda/main/install.ps1 | iex"
 ```
 
-If PowerShell can't find `canvaspanda`, run `py -m canvaspanda` instead.
-On Mac or Linux: `pipx install .`
+You don't need Python or admin rights. From then on, type `canvaspanda` in any terminal.
+
+**Mac or Linux:** with [uv](https://docs.astral.sh/uv/) installed,
+
+```
+uv tool install https://github.com/Yuvi42bit/CanvasPanda/archive/refs/heads/main.zip
+```
 
 The first run asks for your Canvas address, a Canvas access token, and an
-[OpenRouter key](https://openrouter.ai/keys).
+[OpenRouter key](https://openrouter.ai/keys) (your OpenRouter account needs some credit).
+If either one expires or stops working, CanvasPanda asks for a new one.
 
-## Commands
+`canvaspanda update` gets the newest version, and `canvaspanda version` shows yours.
+
+## Commands in the app
 
 | | |
 |---|---|
@@ -53,3 +59,6 @@ pip install -e ".[server]"
 python -m unittest discover tests
 uvicorn canvaspanda.main:app
 ```
+
+To release: set `__version__` in `canvaspanda/__init__.py` and merge to `main`. The
+installer and `canvaspanda update` both install from there.

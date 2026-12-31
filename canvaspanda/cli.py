@@ -163,8 +163,43 @@ def flashing(title: str) -> Iterator[Flash]:
 
 # --- setup -------------------------------------------------------------------
 
-def link_canvas() -> None:
+def link_canvas(address: str = "") -> None:
+    """Ask for a Canvas address (unless given) and token until they work."""
     bullet("Link your Canvas account")
+    while True:
+        address = address or _ask_address()
+        console.print()
+        say(f"  Make an access token at {address}\n"
+            "    1. Open Account > Settings\n"
+            "    2. Scroll to Approved Integrations\n"
+            "    3. Click + New Access Token, then copy the token\n"
+            "  The token works like a password. It is saved only on this computer.", DIM)
+        _ask("  Press Enter to open that page in your browser ")
+        webbrowser.open(address + "/profile/settings")
+        while True:
+            token = _ask("  Paste the token (right-click pastes): ", secret=True)
+            if not token:
+                continue
+            try:
+                with flashing("Checking"):
+                    user = api.CanvasClient(address, token).get("/users/self")
+            except api.CanvasError as exc:
+                if exc.status == 401:
+                    say("  Canvas didn't accept that token. Try pasting it again.", "red")
+                    continue
+                say(f"  {exc}. Check the address and try again.\n", "red")
+                address = ""
+                break
+            name = user.get("short_name") or user.get("name") or ""
+            config.save(CANVAS_BASE_URL=address, CANVAS_API_TOKEN=token,
+                        STUDENT_NAME=name.split(" ")[0])
+            api.get_client.cache_clear()
+            bullet(f"Linked to Canvas as {clean(name)}")
+            console.print()
+            return
+
+
+def _ask_address() -> str:
     say("  Type the address you see when you are logged in to Canvas,\n"
         "  for example yourschool.instructure.com", DIM)
     while True:
@@ -174,50 +209,22 @@ def link_canvas() -> None:
         if "://" not in address:
             address = "https://" + address
         try:
-            origin = api.CanvasClient(address, "none").origin
+            return api.CanvasClient(address, "none").origin
         except ValueError:
             say("  That doesn't look like a web address.", "red")
-            continue
-
-        console.print()
-        say("  Now make an access token. In Canvas:\n"
-            "    1. Open Account > Settings\n"
-            "    2. Scroll to Approved Integrations\n"
-            "    3. Click + New Access Token, then copy the token\n"
-            "  The token works like a password. It is saved only on this computer.", DIM)
-        _ask("  Press Enter to open that page in your browser ")
-        webbrowser.open(origin + "/profile/settings")
-        token = _ask("  Paste the token (right-click pastes): ", secret=True)
-        if not token:
-            continue
-        try:
-            with flashing("Checking"):
-                user = api.CanvasClient(origin, token).get("/users/self")
-        except api.CanvasError as exc:
-            if exc.status == 401:
-                say("  Canvas didn't accept that token. Let's try again.\n", "red")
-            else:
-                say(f"  {exc}. Check the address and try again.\n", "red")
-            continue
-        name = user.get("short_name") or user.get("name") or ""
-        config.save(CANVAS_BASE_URL=origin, CANVAS_API_TOKEN=token,
-                    STUDENT_NAME=name.split(" ")[0])
-        api.get_client.cache_clear()
-        bullet(f"Linked to Canvas as {clean(name)}")
-        console.print()
-        return
 
 
-def link_openrouter() -> None:
+def link_openrouter(can_keep: bool = False) -> None:
+    """Ask for an OpenRouter key until one works."""
     bullet("Connect the bot")
     say("  The bot runs on OpenRouter. Make a key at https://openrouter.ai/keys\n"
         "  What it reads to answer you is sent to OpenRouter and the AI model.", DIM)
-    keep = "" if not config.get_api_key() else "Enter keeps the current one, "
+    keep = "Enter keeps the current one, " if can_keep else ""
     while True:
         key = _ask(f"  Paste the key ({keep}right-click pastes): ", secret=True)
-        if not key and keep:
-            return
         if not key:
+            if can_keep:
+                return
             continue
         try:
             with flashing("Checking"):
@@ -230,7 +237,26 @@ def link_openrouter() -> None:
             bullet("Bot connected")
             console.print()
             return
-        say("  OpenRouter didn't accept that key.", "red")
+        say("  OpenRouter didn't accept that key. Try pasting it again.", "red")
+
+
+def ensure_linked() -> None:
+    """Ask for whatever is missing or no longer valid.
+
+    An expired Canvas token is noticed by the sync that follows; see sync().
+    """
+    if not (config.get("CANVAS_BASE_URL") and config.get("CANVAS_API_TOKEN")):
+        link_canvas(config.get("CANVAS_BASE_URL"))
+    key = config.get_api_key()
+    if key:
+        try:
+            with flashing("Checking"):
+                if check_api_key(key):
+                    return
+        except BrainError:
+            return  # offline, so the key can't be judged now
+        bullet("Your OpenRouter key no longer works", "It may have expired or been deleted.")
+    link_openrouter()
 
 
 def _ask(label: str, secret: bool = False) -> str:
@@ -240,19 +266,31 @@ def _ask(label: str, secret: bool = False) -> str:
 # --- sync --------------------------------------------------------------------
 
 def sync(agent: Agent) -> None:
-    """Sync with a flashing status. On failure the saved data stays usable."""
-    try:
-        with flashing("Syncing") as flash:
-            def progress(step: str) -> None:
-                flash.step = step
+    """Sync with a flashing status, asking for a new token if Canvas refuses it.
 
-            log = sync_all(progress)
-    except api.CanvasError as exc:
-        bullet("Couldn't sync", f"{exc}. Using what was saved last time.")
-        return
-    except KeyboardInterrupt:
-        bullet("Sync stopped", "Type /sync to finish it.")
-        return
+    On any other failure the saved data stays usable.
+    """
+    while True:
+        try:
+            with flashing("Syncing") as flash:
+                def progress(step: str) -> None:
+                    flash.step = step
+
+                log = sync_all(progress)
+            break
+        except api.CanvasError as exc:
+            if exc.status != 401:
+                bullet("Couldn't sync", f"{exc}. Using what was saved last time.")
+                return
+        except KeyboardInterrupt:
+            bullet("Sync stopped", "Type /sync to finish it.")
+            return
+        bullet("Your Canvas token no longer works", "It may have expired or been deleted.")
+        try:
+            link_canvas(config.get("CANVAS_BASE_URL"))
+        except (KeyboardInterrupt, EOFError):
+            bullet("Not synced", "Using what was saved last time. Type /sync to try again.")
+            return
     agent.sync_log = log
 
     counts = [f"{len(log[word])} {word}" for word in ("added", "updated", "removed") if log[word]]
@@ -327,7 +365,17 @@ def answer(agent: Agent, message: str) -> None:
 
             reply = agent.chat(message, on_tool)["reply"]
     except BrainError as exc:
-        bullet("The bot couldn't answer", clean(str(exc)))
+        if exc.status != 401:
+            bullet("The bot couldn't answer", clean(str(exc)))
+            return
+        bullet("Your OpenRouter key no longer works", "It may have expired or been deleted.")
+        try:
+            link_openrouter()
+        except (KeyboardInterrupt, EOFError):
+            bullet("Stopped")
+            return
+        agent.brain = Brain()
+        answer(agent, message)
         return
     except KeyboardInterrupt:
         bullet("Stopped")
@@ -398,7 +446,7 @@ def run_command(agent: Agent, command: str) -> None:
     elif command == "/link":
         try:
             link_canvas()
-            link_openrouter()
+            link_openrouter(can_keep=bool(config.get_api_key()))
         except (KeyboardInterrupt, EOFError):
             bullet("Stopped", "Anything not confirmed above is unchanged.")
             return
@@ -413,14 +461,11 @@ def run_command(agent: Agent, command: str) -> None:
 
 
 def main() -> int:
-    linked = bool(config.get("CANVAS_BASE_URL") and config.get("CANVAS_API_TOKEN"))
+    """Run the app. __main__.py handles commands like `canvaspanda update`."""
     welcome()
     console.print()
     try:
-        if not linked:
-            link_canvas()
-        if not config.get_api_key():
-            link_openrouter()
+        ensure_linked()
     except (KeyboardInterrupt, EOFError):
         say("Setup isn't finished. Run canvaspanda to continue.", DIM)
         return 1

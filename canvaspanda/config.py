@@ -18,8 +18,11 @@ DATA_DIR = Path(os.getenv("CANVASPANDA_HOME") or Path.home() / ".canvaspanda")
 
 
 def get(name: str) -> str:
-    """A setting from the environment or .env, or "" if unset."""
-    return os.getenv(name) or dotenv_values(DATA_DIR / ".env").get(name) or ""
+    """A setting from .env, else the environment, or "" if unset.
+
+    .env wins, so a token you just entered replaces an old one set elsewhere.
+    """
+    return dotenv_values(DATA_DIR / ".env").get(name) or os.getenv(name) or ""
 
 
 def save(**settings: str) -> None:

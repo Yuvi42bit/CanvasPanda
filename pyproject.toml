@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "canvaspanda"
 description = "A homework assistant for Canvas, in your terminal"
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dynamic = ["version"]
 dependencies = [
     "prompt_toolkit>=3.0.40",
@@ -20,8 +22,11 @@ dependencies = [
 [project.optional-dependencies]
 server = ["fastapi>=0.110", "uvicorn>=0.29"]
 
+[project.urls]
+Source = "https://github.com/Yuvi42bit/CanvasPanda"
+
 [project.scripts]
-canvaspanda = "canvaspanda.cli:main"
+canvaspanda = "canvaspanda.__main__:main"
 
 [tool.setuptools]
 packages = ["canvaspanda"]
