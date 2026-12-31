@@ -78,7 +78,12 @@ def local_time(value: str | None) -> str | None:
         return None
     zone = config.get("TIMEZONE")
     moment = datetime.fromisoformat(value).astimezone(ZoneInfo(zone) if zone else None)
-    return moment.strftime("%a %Y-%m-%d %H:%M")
+    return f"{moment:%a %Y-%m-%d} {clock(moment)}"
+
+
+def clock(moment: datetime) -> str:
+    """12-hour time, like "3:05 PM"."""
+    return f"{moment.hour % 12 or 12}:{moment:%M} {'AM' if moment.hour < 12 else 'PM'}"
 
 
 if __name__ == "__main__":

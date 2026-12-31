@@ -37,6 +37,7 @@ If either one expires or stops working, CanvasPanda asks for a new one.
 |---|---|
 | `/sync` | check Canvas for anything new (also happens every time you open it) |
 | `/notes` | show what is marked done and every note |
+| `/classes` | show what it has learned about each class; `/classes forget 3` deletes number 3 |
 | `/clear` | start a new conversation |
 | `/model` | choose the AI model; `/model default` goes back to the standard one |
 | `/key` | show or change your Canvas token and OpenRouter key |
@@ -44,6 +45,14 @@ If either one expires or stops working, CanvasPanda asks for a new one.
 
 Click **CanvasPanda** above an answer to show or hide its thinking. Press Esc to stop
 it, and select text with the mouse and press Ctrl+C to copy it.
+
+## Class profiles
+
+CanvasPanda gets to know how each class works: where the teacher puts homework, what
+they mean by "due Friday", how they want work done. It learns when you tell it, and by
+studying new posts after a sync, a few facts at a time. A habit counts once three posts
+show it. What you say always wins over what it worked out. The bot gets a class's profile
+whenever it looks something up in that class.
 
 ## Your data
 
@@ -55,12 +64,12 @@ Canvas token, your OpenRouter key and your scores.
 | `sync.db` | what Canvas has, plus the original PDFs |
 | `parsed.db` | the same, plus the text of the PDFs |
 | `brief.db` | names and dates only, for the bot's system prompt |
-| `sqlbot.db` | done, priority, tags and a note for each assignment and announcement |
+| `sqlbot.db` | done, priority, tags and a note for each assignment and announcement, and the class profiles |
 
 Syncing never replaces your flags or notes; it only marks work done once, when Canvas
 first shows it as submitted. `sqlbot.db` is the only file a sync can't rebuild.
 CanvasPanda only reads from Canvas. What the bot reads to answer you is sent to
-OpenRouter and the AI model.
+OpenRouter and the AI model, and so are the newest posts of a class when it studies them.
 
 ## Development
 

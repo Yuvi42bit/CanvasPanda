@@ -5,7 +5,8 @@ parsed.db  written by parse.py: the same tables, plus the text of each PDF.
            This is the one the bot's tools read.
 brief.db   written by brief.py: only names and dates, for the bot's system prompt
 sqlbot.db  the bot's own notebook: done, priority, tags and a note for every
-           assignment and announcement. Nothing from Canvas can replace these.
+           assignment and announcement, and what it has learned about each
+           class (see profiles.py). Nothing from Canvas can replace these.
 
 sqlbot.db is attached to sync.db and parsed.db connections under the name "bot".
 
@@ -121,7 +122,22 @@ CREATE TABLE IF NOT EXISTS bot.{table} (
 );
 """
     for table in TABLES.values()
-)
+) + """
+-- source: student (said in the chat) | posts (learned; post_ids is the evidence)
+CREATE TABLE IF NOT EXISTS bot.class_facts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    course_id  INTEGER NOT NULL,
+    fact       TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    post_ids   TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+-- Posts already used for learning. version changes when a post is edited.
+CREATE TABLE IF NOT EXISTS bot.studied_posts (
+    item_id TEXT PRIMARY KEY,
+    version TEXT NOT NULL
+);
+"""
 BRIEF_SCHEMA = """
 CREATE TABLE IF NOT EXISTS courses (
     course_id     INTEGER PRIMARY KEY,

@@ -7,12 +7,13 @@ time, so the window stays responsive.
 from __future__ import annotations
 
 import queue
+import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
 from typing import Any, Callable, Iterator
 
-from . import __version__, api, config, db, ui
+from . import __version__, api, config, db, profiles, ui
 from .agent import Agent
 from .brain import Brain, BrainError, current_model
 from .brief import build_brief, local_time
@@ -27,6 +28,7 @@ MAX_CHANGES_SHOWN = 8
 HELP = [
     ("/sync", "check Canvas for anything new"),
     ("/notes", "show what is marked done and every note"),
+    ("/classes", "show what it has learned about each class (/classes forget 3 deletes one)"),
     ("/clear", "start a new conversation"),
     ("/model", "choose the AI model (/model default: the standard one)"),
     ("/key", "show or change your Canvas token and OpenRouter key"),
@@ -35,12 +37,15 @@ HELP = [
     ("Up, Down", "messages you sent before"),
     ("Ctrl+C", "copy the selected text, or quit"),
 ]
-EXAMPLES = ["What homework do I have?", "What's new since last time?", "I finished part 1 of the essay"]
+EXAMPLES = ["What homework do I have?", "What's new since last time?", "I finished part 1 of the essay",
+            "Remember that my bio teacher never takes late work"]
 TOOL_LABELS = {
     "search_items": "Search",
     "get_upcoming_work": "Upcoming work",
     "read_items": "Read",
     "update_bot_flags": "Update notes",
+    "get_class_profile": "Class profile",
+    "update_class_profile": "Update class profile",
 }
 
 
@@ -56,6 +61,9 @@ def _tool_detail(name: str, result: dict[str, Any]) -> str:
                 f"{len(late)} overdue, {len(news)} recent announcements")
     if name == "read_items":
         return ", ".join(i["name"] for i in result["items"]) or "nothing found"
+    if name in ("get_class_profile", "update_class_profile"):
+        count = len(result["profile"])
+        return f"{result['class']}, {count} thing{'' if count == 1 else 's'} known"
     flags = result["bot_flags"]
     parts = [f"{result['name']}: {'done' if flags['done'] else 'not done'}"]
     if flags["priority"]:
@@ -90,6 +98,7 @@ class Console:
         self.flash: ui.Flash | None = None  # what the line above the box says
         self.agent: Agent = None  # type: ignore[assignment]  # made by open()
         self.last_synced = ""
+        self.learning = threading.Lock()  # held while studying new posts
 
     def run(self) -> None:
         """Show the chat until the user leaves."""
@@ -103,8 +112,9 @@ class Console:
 
     def about(self) -> tuple[str, str, str]:
         name = config.get("STUDENT_NAME")
+        activity = "  ·  learning your classes" if self.learning.locked() else ""
         return (f"Welcome back, {clean(name)}!" if name else "Welcome!",
-                current_model().split("/")[-1], self.last_synced)
+                current_model().split("/")[-1], self.last_synced + activity)
 
     def status(self) -> str:
         flash = self.flash
@@ -225,6 +235,26 @@ class Console:
         self.agent.sync_log = log
         self._read_last_synced()
         self._show_sync(log)
+        # On its own thread: this can take a while, and must not hold up the chat.
+        threading.Thread(target=self.learn, daemon=True).start()
+
+    def learn(self) -> None:
+        """Update the class profiles from new posts. If it fails, the next sync retries."""
+        with self.learning:
+            try:
+                changes = profiles.learn(Brain())
+            except (BrainError, sqlite3.Error):
+                return
+        if changes:
+            self.jobs.put(lambda: self._show_learned(changes))
+
+    def _show_learned(self, changes: list[dict[str, Any]]) -> None:
+        signs = {"add": "+", "reword": "~", "remove": "-"}
+        lines = [(f"{signs[c['action']]} {clean(c['class'])}: {clean(c['fact'])}", "dim")
+                 for c in changes[:MAX_CHANGES_SHOWN]]
+        if len(changes) > MAX_CHANGES_SHOWN:
+            lines.append((f"and {len(changes) - MAX_CHANGES_SHOWN} more", "dim"))
+        self.note("Learned about your classes", [*lines, ("/classes shows everything", "detail")])
 
     def _show_sync(self, log: dict[str, Any]) -> None:
         counts = [f"{len(log[w])} {w}" for w in ("added", "updated", "removed") if log[w]]
@@ -283,6 +313,8 @@ class Console:
             self.sync()
         elif command == "/notes":
             self.show_notes()
+        elif command == "/classes":
+            self.classes(argument)
         elif command == "/clear":
             self.agent.reset()
             self.show("cleared")
@@ -307,6 +339,32 @@ class Console:
                 bullet(f"No command called {clean(command)}")
             self.note("Try asking", [(line, "detail") for line in EXAMPLES])
             self.note("Commands", [(f"{name:<10}{what}", "detail") for name, what in HELP])
+
+    def classes(self, argument: str) -> None:
+        """Show every class profile, or delete a fact with "forget 3"."""
+        with closing(db.connect_parsed()) as conn:
+            if argument:
+                word, _, number = argument.partition(" ")
+                if word.lower() != "forget" or not number.strip().isdecimal():
+                    bullet("Type /classes, or /classes forget 3 to delete number 3")
+                    return
+                fact = profiles.forget(conn, int(number))
+                bullet("Forgotten" if fact else f"There is no number {int(number)}", fact or "")
+                return
+            names = {i["id"]: i["name"] for i in db.list_items(conn)}
+            courses = conn.execute(
+                "SELECT course_id, official_name FROM courses WHERE active ORDER BY official_name"
+            ).fetchall()
+            for course_id, name in courses:
+                lines = []
+                for fact in profiles.get_profile(conn, course_id):
+                    lines.append((f"{fact['id']}. {clean(fact['fact'])}", "detail"))
+                    posts = [clean(names[p]) for p in fact["post_ids"] if p in names]
+                    why = "you said so" if fact["source"] == "student" else (
+                        f"from {', '.join(posts[:4])}" + (" and more" if len(posts) > 4 else "")
+                        if posts else "from posts that are gone now")
+                    lines.append((f"   {why}", "dim"))
+                self.note(clean(name), lines or [("nothing yet", "dim")])
 
     def show_notes(self) -> None:
         """sqlbot.db, leaving out entries nobody has touched."""
