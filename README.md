@@ -42,13 +42,32 @@ Change it any time with `/provider`.
 - **Llama** runs a model on your own computer with
   [llama.cpp](https://github.com/ggml-org/llama.cpp), for free. Made for Windows for now.
 
-For Llama, you need llama.cpp (its Vulkan build, to use your graphics card) and at least
-one chat model as a `.gguf` file. Choose Llama, and CanvasPanda finds both, lists your
-models, and starts the one you pick. You don't need to start llama.cpp yourself. If
-it has an error, CanvasPanda stops it, and your next message starts it again. The
+Choose Llama, and CanvasPanda looks for llama.cpp and for models (`.gguf` files) on your
+computer. If llama.cpp isn't there, it offers to install it:
+
+| | |
+|---|---|
+| ROCm | AMD graphics cards |
+| CUDA | NVIDIA graphics cards |
+| Vulkan | AMD, Intel and NVIDIA; recommended for integrated graphics |
+| CPU | no graphics card needed, but slowest |
+
+If you have no models, it offers to download one:
+
+| | Download | |
+|---|---|---|
+| DeepSeek V4 Pro Qwen3.5 4B | 2.8 GB | a Qwen model that others trained on DeepSeek's answers; DeepSeek has no 4B of its own |
+| Gemma 4 E4B | 4.6 GB | by Google |
+| Qwen3.5 4B | 3.0 GB | by Alibaba |
+| Llama 3.2 3B | 2.0 GB | by Meta, which has no 4B; weakest at finding homework |
+
+Everything goes into `.canvaspanda` in your user folder. You can press Esc to stop a
+download; choose the same one again to go on from there. You don't need to start
+llama.cpp yourself. If it has an error, CanvasPanda stops it, and your next message
+starts it again. The
 top of the window shows `running on GPU`, `CPU` or `GPU + CPU` (too big to fit on the
 graphics card, so slower).
-If you download another model later, `/model` and then **Search again** finds it.
+`/model` also has **Download a model**, and **Search again** for models you added yourself.
 
 Small models make more mistakes and can miss homework, so use the biggest one that fits
 your graphics card.

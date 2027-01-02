@@ -6,19 +6,23 @@ OpenRouter is the one chosen.
 
 from __future__ import annotations
 
-from . import config, keys, llama, models
+from . import config, downloads, keys, llama, models
 from .brain import Brain, BrainError, current_model
 from .ui import ask, bullet, choose, clean, flashing
 
 OPENROUTER, LLAMA = "openrouter", "llama"
+VULKAN = [b.name for b in downloads.BUILDS].index("Vulkan")  # chosen at first in the lists
+QWEN = [o.name for o in downloads.OFFERS].index("Qwen3.5 4B")
 
 
 def current() -> str:
-    """The chosen one, or "" before the first choice."""
+    """The chosen one, or "" before the first choice.
+
+    A key saved before there was a choice doesn't count: nothing may ask about OpenRouter
+    until it is chosen.
+    """
     chosen = config.get("CANVASPANDA_PROVIDER")
-    if chosen in (OPENROUTER, LLAMA):
-        return chosen
-    return OPENROUTER if config.get_api_key() else ""  # set up before there was a choice
+    return chosen if chosen in (OPENROUTER, LLAMA) else ""
 
 
 def label() -> str:
@@ -46,46 +50,97 @@ def choose_provider() -> bool:
         config.save(CANVASPANDA_PROVIDER=OPENROUTER)
         llama.stop()
     else:
-        pick_local_model(search=not (llama.models() and llama.load_state().get("server")))
+        pick_local_model(search=not (llama.models() and llama.has_server()))
         config.save(CANVASPANDA_PROVIDER=LLAMA)
     return linked
 
 
 def pick_local_model(search: bool = False) -> bool:
-    """Choose one of the models on this computer. Returns whether it changed."""
+    """Choose one of the models on this computer, or download one. Returns whether it changed.
+
+    Without llama.cpp, it is installed first.
+    """
     while True:
         if search:
-            _search()
+            with flashing("Searching for llama.cpp and your models") as flash:
+                llama.find(flash.update)
+        _ensure_server()
         found = llama.models()
         now = llama.load_state().get("model")
+        if not found:
+            if path := _download_model("Would you like to download a model?", "You have no models yet."):
+                llama.save_state(model=path)
+                return path != now
+            continue
         options = [(m.name, f"{m.size / 1e9:.1f} GB" + ("  (in use)" if m.path == now else ""))
                    for m in found]
-        options.append(("Search again", "look for new models on this computer"))
+        options += [("Search again", "look for new models on this computer"),
+                    ("Download a model", "choose from a few small ones")]
         picked = choose("Choose a model", "These are the models on this computer.", options,
                         next((n for n, m in enumerate(found) if m.path == now), 0))
-        if picked < len(found):
-            llama.save_state(model=found[picked].path)
-            return found[picked].path != now
-        search = True
+        if picked == len(found) + 1:
+            path = _download_model("Download a model", "")
+            if not path:
+                continue
+        elif picked == len(found):
+            search = True
+            continue
+        else:
+            path = found[picked].path
+        llama.save_state(model=path)
+        return path != now
 
 
-def _search() -> None:
-    with flashing("Searching for llama.cpp and your models") as flash:
-        llama.find(flash.update)
+def _ensure_server() -> None:
+    """Install llama.cpp, or ask where it is, if it wasn't found."""
     error = ""
-    while not llama.load_state().get("server"):
-        path = ask("Where is llama.cpp?",
-                   f"{llama.SERVER_NAME} wasn't found. In File Explorer, right-click it, choose "
-                   "Copy as path, and paste that here.", f"Path of {llama.SERVER_NAME}", error)
-        error = "That program doesn't run."
-        llama.use_best_server([path] if path else [])
+    while not llama.has_server():
+        options = [(b.name, b.what) for b in downloads.BUILDS] if llama.WINDOWS else []
+        options.append(("I already have it", "type where it is"))
+        picked = choose("Would you like to install llama.cpp?" if llama.WINDOWS else "llama.cpp wasn't found",
+                        error or "It runs the model, and wasn't found on this computer. Choose the "
+                        "version for your graphics card.", options,
+                        VULKAN if llama.WINDOWS else 0)
+        if picked == len(options) - 1:
+            path = ask("Where is llama.cpp?",
+                       f"In File Explorer, right-click {llama.SERVER_NAME}, choose Copy as path, and "
+                       "paste that here.", f"Path of {llama.SERVER_NAME}")
+            error = "" if path and llama.use_best_server([path]) else "That program doesn't run."
+            continue
+        build = downloads.BUILDS[picked]
+        try:
+            with flashing(f"Installing llama.cpp for {build.name}") as flash:
+                downloads.install_llama(build, flash.update)
+            bullet("llama.cpp is installed", llama.load_state().get("device") or "runs on the processor")
+        except downloads.DownloadError as exc:
+            error = str(exc)
+
+
+def _download_model(title: str, text: str) -> str:
+    """Returns the path of the chosen model, or "" if a folder with models was given instead."""
     error = ""
-    while not llama.models():
-        folder = ask("Where are your models?",
-                     "No models were found. Models for llama.cpp are files that end in .gguf",
-                     "Path of the folder they are in", error)
-        error = "There are no .gguf models in that folder."
-        llama.save_state(folders=[folder] if folder else [])
+    about = "Bigger ones are usually better, and need more graphics memory."
+    options = [(offer.name, offer.what) for offer in downloads.OFFERS]
+    options.append(("I already have one", "type the folder it is in"))
+    while True:
+        picked = choose(title, error or f"{text} {about}".strip(), options, QWEN)
+        if picked == len(options) - 1:
+            folder = ask("Where are your models?", "Models for llama.cpp are files that end in .gguf",
+                         "Path of the folder they are in")
+            before = llama.load_state().get("folders", [])
+            count = len(llama.models())
+            llama.save_state(folders=[*before, folder] if folder and folder not in before else before)
+            if len(llama.models()) > count:
+                return ""
+            llama.save_state(folders=before)
+            error = "There are no new .gguf models in that folder."
+            continue
+        offer = downloads.OFFERS[picked]
+        try:
+            with flashing(f"Downloading {offer.name}") as flash:
+                return downloads.get_model(offer, flash.update)
+        except downloads.DownloadError as exc:
+            error = str(exc)
 
 
 def connect(checked: bool = False) -> Brain:
@@ -99,7 +154,7 @@ def connect(checked: bool = False) -> Brain:
         if not checked:
             keys.ensure_openrouter()
         return Brain()
-    if not llama.load_state().get("model"):
+    if not (llama.load_state().get("model") and llama.has_server()):
         pick_local_model(search=True)
     with flashing("Starting") as flash:
         running = llama.start(llama.load_state()["model"], flash.update)

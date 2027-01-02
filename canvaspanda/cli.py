@@ -138,9 +138,9 @@ class Console:
     def run(self) -> None:
         """Show the chat until the user leaves."""
         self.jobs.put(self.open)
-        threading.Thread(target=self.work, daemon=True).start()
-        threading.Thread(target=self.watch_reminders, daemon=True).start()
-        with ui.shown_by(self):
+        with ui.shown_by(self):  # first, or a quick question would end up behind the window
+            threading.Thread(target=self.work, daemon=True).start()
+            threading.Thread(target=self.watch_reminders, daemon=True).start()
             ChatApp(self).run()
         self.running = False
         llama.kill()

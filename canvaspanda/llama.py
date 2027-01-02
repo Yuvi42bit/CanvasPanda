@@ -66,6 +66,15 @@ def save_state(**changes: Any) -> None:
         json.dumps({**load_state(), **changes}, indent=2), encoding="utf-8")
 
 
+def has_server() -> bool:
+    return os.path.isfile(load_state().get("server", ""))
+
+
+def models_folder() -> Path:
+    """Where downloads.py puts models."""
+    return config.DATA_DIR / "models"
+
+
 def find(on_progress: Progress) -> None:
     """Search the computer for llama-server and models, and remember where they are."""
     servers, folders = [], set()
@@ -117,12 +126,12 @@ def use_best_server(servers: list[str], on_progress: Progress = lambda step: Non
     best: tuple[int, str, str] | None = None
     for server in dict.fromkeys(os.path.realpath(s) for s in servers):
         on_progress(f"checking {server}")
-        devices = _devices(server)
-        if devices is None:
+        cards = devices(server)
+        if cards is None:
             continue  # it doesn't run
-        vulkan = [d for d in devices if d.startswith("Vulkan")]
-        device = (vulkan or devices or [""])[0]
-        rank = 2 if vulkan else 1 if devices else 0
+        vulkan = [d for d in cards if d.startswith("Vulkan")]
+        device = (vulkan or cards or [""])[0]
+        rank = 2 if vulkan else 1 if cards else 0
         if best is None or rank > best[0]:
             best = (rank, server, device)
     if best:
@@ -130,7 +139,7 @@ def use_best_server(servers: list[str], on_progress: Progress = lambda step: Non
     return best is not None
 
 
-def _devices(server: str) -> list[str] | None:
+def devices(server: str) -> list[str] | None:
     """Graphics cards a llama-server can use, like "Vulkan · AMD Radeon RX 7600"."""
     output = _output(server, "--list-devices")
     if output is None:
@@ -166,9 +175,9 @@ def name_of(path: str) -> str:
 
 
 def models() -> list[Model]:
-    """Chat models in the folders find() saw, so new downloads there show up too."""
+    """Chat models in the folders find() saw and in our own, so new downloads there show up too."""
     found: dict[str, Model] = {}
-    for folder in load_state().get("folders", []):
+    for folder in [*load_state().get("folders", []), str(models_folder())]:
         try:
             files = [f for f in Path(folder).iterdir() if f.suffix.lower() == ".gguf"]
             for file in files:
@@ -256,7 +265,7 @@ def _wait(running: _Running, on_progress: Progress) -> None:
     while time.monotonic() < deadline:
         on_progress(name_of(running.model))
         if running.process.poll() is not None:
-            raise BrainError(f"{name_of(running.model)} couldn't start: {_last_error()}")
+            raise BrainError(f"{name_of(running.model)} couldn't start: {_last_error(running.process.returncode)}")
         try:
             if session.get(running.url + "/health", timeout=5).status_code == 200:
                 return
@@ -280,12 +289,14 @@ def _log() -> str:
         return ""
 
 
-def _last_error() -> str:
-    log = _log()
+def _last_error(code: int) -> str:
+    # Without what is only information, like "rope_finetuned = unknown".
+    log = "\n".join(line for line in _log().splitlines() if not re.match(r"[\d.]+ [DIT] ", line))
     if re.search(r"out of (device |host )?memory|ErrorOutOf\w*Memory|failed to allocate", log, re.I):
         return "it needs more memory than there is. Try a smaller model"
     lines = [line for line in log.splitlines() if re.search(r"error|failed|unknown", line, re.I)]
-    return f"{lines[0].strip()[:200]} (details in {log_path()})" if lines else f"see {log_path()}"
+    return f"{lines[0].strip()[:200]} (details in {log_path()})" if lines else (
+        f"llama.cpp stopped with code {code}. See {log_path()}")
 
 
 def _where(device: str) -> str:

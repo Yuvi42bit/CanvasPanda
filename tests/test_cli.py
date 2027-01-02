@@ -13,7 +13,7 @@ from rich.console import Console
 from textual import events
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from canvaspanda import api, brain, chat, cli, config, keys, llama, models, provider, ui, updater
+from canvaspanda import api, brain, chat, cli, config, downloads, keys, llama, models, provider, ui, updater
 from canvaspanda.brain import DEFAULT_MODEL, BrainError
 
 LOG = {"added": [], "updated": [], "removed": [], "unchanged_count": 1, "errors": [],
@@ -69,6 +69,7 @@ class AppTest(unittest.TestCase):
     def link(self, token="good", key="good-key"):
         config.save(CANVAS_BASE_URL="https://x.edu", CANVAS_API_TOKEN=token)
         config.save_api_key(key)
+        config.save(CANVASPANDA_PROVIDER="openrouter")
 
     def saved(self):
         return config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN"), config.get_api_key()
@@ -133,7 +134,7 @@ class ProviderTest(AppTest):
 
     def setUp(self):
         super().setUp()
-        self.folder = config.DATA_DIR / "models"
+        self.folder = config.DATA_DIR / "my models"
         self.folder.mkdir()
         for name, size in (("Big.gguf", 60), ("mmproj-Big.gguf", 60), ("tiny.gguf", 1),
                            ("Split-00001-of-00002.gguf", 60), ("Split-00002-of-00002.gguf", 60)):
@@ -147,7 +148,9 @@ class ProviderTest(AppTest):
                                   "Vulkan · Card", True)
 
         def find(on_progress):
-            llama.save_state(folders=[str(self.folder)], server="llama-server")
+            server = config.DATA_DIR / "llama-server"
+            server.touch()
+            llama.save_state(folders=[str(self.folder)], server=str(server))
 
         for name, new in (("start", start), ("find", mock.Mock(side_effect=find)),
                           ("stop", mock.Mock())):
@@ -189,17 +192,80 @@ class ProviderTest(AppTest):
             process.poll.return_value = 1  # it stopped
             self.assertEqual(provider.label(), "Big on this computer")
 
+    def test_why_a_model_did_not_start(self):
+        for log, expected in (
+            ("0.01.2 I print_info: rope_finetuned = unknown\n", "stopped with code -9"),
+            ("0.01.2 I x: failed = 0\n0.01.3 E load: error loading model: bad magic\n", "bad magic"),
+            ("ggml_vulkan: Device memory allocation failed: ErrorOutOfDeviceMemory\n", "more memory"),
+        ):
+            llama.log_path().write_text(log)
+            self.assertIn(expected, llama._last_error(-9))
+
     def test_first_choice_openrouter_asks_for_its_key_once(self):
         self.picks, self.typed = ["OpenRouter"], ["good-key"]
         self.assertFalse(provider.connect().local)
         self.assertEqual(self.key_check.call_count, 1)
         self.assertEqual(self.links, [brain.KEYS_URL])
 
-    def test_an_old_setup_stays_on_openrouter(self):
+    def test_an_old_key_alone_does_not_bring_up_openrouter(self):
+        self.link(key="expired")
+        config.save(CANVASPANDA_PROVIDER="")
+        self.balance.return_value = 0
+        self.picks = ["Llama", "Big"]
+        self.assertTrue(provider.connect().local)
+        self.assertEqual(self.typed + [link for link in self.links if link], [])
+        self.key_check.assert_not_called()
+        self.balance.assert_not_called()
+
+    def install(self, build, on_progress):
+        self.installs.append(build.name)
+        if build.name == "ROCm":
+            raise downloads.DownloadError("No card.")
+        server = config.DATA_DIR / "installed"
+        server.touch()
+        llama.save_state(server=str(server), device="CUDA · Card")
+
+    def test_nothing_is_installed_yet(self):
+        self.installs = []
+        llama.find.side_effect = None
+
+        def get_model(offer, on_progress):
+            path = llama.models_folder() / offer.file
+            path.parent.mkdir()
+            with open(path, "wb") as file:
+                file.truncate(60_000_000)
+            return str(path)
+
+        self.picks = ["Llama", "ROCm", "CUDA", "Gemma 4 E4B"]
+        with mock.patch.object(llama, "WINDOWS", True), \
+                mock.patch.object(downloads, "install_llama", self.install), \
+                mock.patch.object(downloads, "get_model", get_model):
+            self.assertTrue(provider.connect().local)
+        self.assertEqual(self.installs, ["ROCm", "CUDA"])
+        self.assertEqual(self.started, ["gemma-4-E4B-it-Q4_0.gguf"])
+        self.assertEqual(self.asked, [
+            "Which AI should CanvasPanda use?", "Would you like to install llama.cpp?",
+            "Would you like to install llama.cpp?", "Would you like to download a model?"])
+        self.key_check.assert_not_called()
+
+    def test_escape_while_downloading(self):
         self.link()
+        llama.find.side_effect = lambda _: self.install(downloads.BUILDS[1], None)
+        self.installs, self.picks = [], ["Llama", "Qwen3.5 4B"]
+        with mock.patch.object(downloads, "get_model", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                provider.choose_provider()
         self.assertEqual(provider.current(), "openrouter")
-        provider.connect()
-        self.assertEqual(self.asked, [])
+
+    def test_a_folder_with_models_can_be_given(self):
+        self.installs = []
+        llama.find.side_effect = lambda _: self.install(downloads.BUILDS[1], None)
+        empty = config.DATA_DIR / "empty"
+        empty.mkdir()
+        self.picks = ["Llama", "I already have one", "I already have one", "Big"]
+        self.typed = [str(empty), str(self.folder)]
+        provider.choose_provider()
+        self.assertEqual(llama.load_state()["folders"], [str(self.folder)])
 
     def test_escape_keeps_the_old_choice(self):
         self.link()
@@ -316,6 +382,17 @@ class ConsoleTest(AppTest):
         while not self.console.events.empty():
             events.append(self.console.events.get())
         return events
+
+    def test_questions_wait_for_the_window(self):
+        seen = []
+
+        class Now:  # a thread that gets going before anything else happens
+            def __init__(self, target, daemon):
+                self.start = lambda: seen.append(ui._window)
+
+        with mock.patch.object(cli.threading, "Thread", Now), mock.patch.object(cli, "ChatApp"):
+            self.console.run()
+        self.assertEqual(seen, [self.console] * 2)
 
     def test_expired_token_is_replaced_and_sync_retried(self):
         self.link(token="expired")
