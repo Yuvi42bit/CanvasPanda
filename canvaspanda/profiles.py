@@ -207,6 +207,10 @@ def _study(brain: Brain, conn: sqlite3.Connection, course_id: int, name: str,
         if item["type"] == "assignment":
             post["due"] = local_time(item["due_at"])
         posts.append(post)
+        if brain.context_chars and len(json.dumps(posts, ensure_ascii=False)) > brain.context_chars // 2:
+            if len(posts) > 1:
+                posts.pop()
+            break
     data = {"class": name, "profile": for_bot(conn, course_id), "posts": posts}
     prompt = PROMPT.format(pattern=PATTERN_POSTS, changes=MAX_CHANGES, chars=MAX_FACT_CHARS)
     answer = brain.complete(

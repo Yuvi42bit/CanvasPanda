@@ -9,7 +9,7 @@ import re
 import textwrap
 import time
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.styles import Style
@@ -52,10 +52,15 @@ def bullet(title: str, detail: str = "") -> None:
 class Flash:
     """A status line that blinks between bright and dim."""
 
-    def __init__(self, title: str) -> None:
+    def __init__(self, title: str, check: Callable[[], None] = lambda: None) -> None:
         self.title = title
         self.step = ""
         self.started = time.monotonic()
+        self.check = check  # raises KeyboardInterrupt once the user wants to stop
+
+    def update(self, step: str) -> None:
+        self.check()
+        self.step = step
 
     def __rich__(self) -> Text:
         elapsed = time.monotonic() - self.started
@@ -78,20 +83,47 @@ def flashing(title: str) -> Iterator[Flash]:
 
 
 _QUESTION_STYLE = Style.from_dict(
-    {"title": "ansiwhite bold", "text": "ansibrightblack", "error": "ansired"}
+    {"title": "ansiwhite bold", "text": "ansibrightblack", "error": "ansired",
+     "link": "ansiwhite underline"}
 )
 
 
-def ask(title: str, text: str, label: str, error: str = "", secret: bool = False) -> str:
-    """Ask a question. All of it disappears from the screen once it is answered."""
+def ask(title: str, text: str, label: str, error: str = "", secret: bool = False,
+        link: tuple[str, str] | None = None) -> str:
+    """Ask a question. All of it disappears from the screen once it is answered.
+
+    `link` is (what it says, web address), shown above the text.
+    """
     if _window:
-        return _unquote(_window.ask(title, text, label, error, secret))
-    message = [("class:title", f"● {title}\n"), ("class:text", _wrap(text))]
+        return _unquote(_window.ask(title, text, label, error, secret, link))
+    message = [("class:title", f"● {title}\n")]
+    if link:  # the address too, as not every terminal can open links
+        words, url = link
+        message += [("", "  "), ("[ZeroWidthEscape]", f"\x1b]8;;{url}\x1b\\"),
+                    ("class:link", words), ("[ZeroWidthEscape]", "\x1b]8;;\x1b\\"),
+                    ("class:text", f"\n  {url}\n\n")]
+    message.append(("class:text", _wrap(text)))
     if error:
         message.append(("class:error", _wrap(error)))
     message.append(("", f"  {label}: "))
     session: PromptSession = PromptSession(erase_when_done=True, style=_QUESTION_STYLE)
     return _unquote(session.prompt(message, is_password=secret))
+
+
+def choose(title: str, text: str, options: list[tuple[str, str]], chosen: int = 0) -> int:
+    """Pick one of `options`, each (name, what it is). Returns its position."""
+    options = [(clean(name), clean(what)) for name, what in options]
+    if _window:
+        return _window.choose(title, text, options, chosen)
+    listed = "\n".join(f"{n}. {name}  {what}" for n, (name, what) in enumerate(options, 1))
+    error = ""
+    while True:
+        answer = ask(title, f"{text}\n\n{listed}", f"Number (Enter for {chosen + 1})", error)
+        if not answer:
+            return chosen
+        if answer.isdecimal() and 1 <= int(answer) <= len(options):
+            return int(answer) - 1
+        error = f"Type a number from 1 to {len(options)}."
 
 
 def _unquote(answer: str) -> str:

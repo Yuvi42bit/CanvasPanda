@@ -21,6 +21,7 @@ from .agent import Agent
 from .api import CanvasError
 from .brain import BrainError
 from .brief import build_brief
+from .provider import background_brain
 from .sync import sync_all
 
 _sync_lock = threading.Lock()
@@ -92,7 +93,7 @@ def post_chat(request: ChatRequest) -> dict[str, Any]:
     conversation_id = request.conversation_id or uuid.uuid4().hex
     try:
         if request.conversation_id is None:
-            _conversations[conversation_id] = Agent()
+            _conversations[conversation_id] = Agent(background_brain())
         agent = _conversations.get(conversation_id)
         if agent is None:  # conversations are kept in memory only
             raise HTTPException(404, "Unknown conversation; it may predate a restart")

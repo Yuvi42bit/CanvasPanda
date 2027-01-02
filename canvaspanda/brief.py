@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from . import config, db
@@ -40,8 +40,12 @@ def build_brief(
             db.upsert(target, db.TABLES[item["type"]], "id", {c: item[c] for c in columns})
 
 
-def brief_text(conn: sqlite3.Connection) -> str:
-    """brief.db as text for the system prompt."""
+def brief_text(conn: sqlite3.Connection, days: int | None = None) -> str:
+    """brief.db as text for the system prompt.
+
+    With `days`, leaves out what was posted, and due, longer ago than that.
+    """
+    since = f"{datetime.now(timezone.utc) - timedelta(days=days):%Y-%m-%dT%H:%M:%SZ}" if days else ""
     lines: list[str] = []
     for course in conn.execute("SELECT * FROM courses ORDER BY official_name").fetchall():
         lines.append(f"\n## {course['official_name']}")
@@ -54,7 +58,11 @@ def brief_text(conn: sqlite3.Connection) -> str:
                 f"SELECT * FROM {table} WHERE course_id = ? ORDER BY {order}",
                 (course["course_id"],),
             ).fetchall()
+            old = [r for r in rows if since and max(
+                r["posted_at"] or "", (r["due_at"] if table == "assignments" else "") or "") < since]
             for row in rows:
+                if row in old:
+                    continue
                 dates = [f"posted {local_time(row['posted_at'])}"]
                 if row["updated_at"] and row["updated_at"] != row["posted_at"]:
                     dates.append(f"edited {local_time(row['updated_at'])}")
@@ -62,7 +70,9 @@ def brief_text(conn: sqlite3.Connection) -> str:
                     dates.insert(0, f"due {local_time(row['due_at']) or 'date not set'}")
                 name = " ".join(row["name"].split())
                 lines.append(f"- [{row['id']}] {name} | {', '.join(dates)}")
-            if not rows:
+            if old:
+                lines.append(f"- {len(old)} older ones are left out; find them with search_items")
+            elif not rows:
                 lines.append("- none")
     return "\n".join(lines).strip() or "Nothing has been synced yet."
 
@@ -72,12 +82,17 @@ def now_local() -> datetime:
     return datetime.now(ZoneInfo(zone)) if zone else datetime.now().astimezone()
 
 
+def to_local(value: str) -> datetime:
+    """A Canvas UTC time in the student's own time zone."""
+    zone = config.get("TIMEZONE")
+    return datetime.fromisoformat(value).astimezone(ZoneInfo(zone) if zone else None)
+
+
 def local_time(value: str | None) -> str | None:
     """A Canvas UTC time in the student's own time zone, with the weekday."""
     if not value:
         return None
-    zone = config.get("TIMEZONE")
-    moment = datetime.fromisoformat(value).astimezone(ZoneInfo(zone) if zone else None)
+    moment = to_local(value)
     return f"{moment:%a %Y-%m-%d} {clock(moment)}"
 
 

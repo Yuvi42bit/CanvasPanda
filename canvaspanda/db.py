@@ -6,7 +6,7 @@ parsed.db  written by parse.py: the same tables, plus the text of each PDF.
 brief.db   written by brief.py: only names and dates, for the bot's system prompt
 sqlbot.db  the bot's own notebook: done, priority, tags and a note for every
            assignment and announcement, and what it has learned about each
-           class (see profiles.py). Nothing from Canvas can replace these.
+           class (see profiles.py), and the calendar (see planner.py). Nothing from Canvas can replace these.
 
 sqlbot.db is attached to sync.db and parsed.db connections under the name "bot".
 
@@ -136,6 +136,16 @@ CREATE TABLE IF NOT EXISTS bot.class_facts (
 CREATE TABLE IF NOT EXISTS bot.studied_posts (
     item_id TEXT PRIMARY KEY,
     version TEXT NOT NULL
+);
+-- See planner.py. day is 2027-01-31 and time 16:00, in the student's time zone.
+CREATE TABLE IF NOT EXISTS bot.calendar (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind     TEXT NOT NULL,
+    title    TEXT NOT NULL,
+    day      TEXT NOT NULL,
+    time     TEXT,
+    done     INTEGER NOT NULL DEFAULT 0,
+    reminded INTEGER NOT NULL DEFAULT 0
 );
 """
 BRIEF_SCHEMA = """

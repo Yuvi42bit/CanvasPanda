@@ -14,6 +14,7 @@ import re
 import sys
 import time
 import unicodedata
+import webbrowser
 from typing import Any
 
 from rich.text import Text
@@ -30,6 +31,7 @@ BLACK, WHITE, SOFT, GREY, DIM = "#0c0c0c", "#ffffff", "#e4e4e4", "#a8a8a8", "#7c
 DOTS = ("●    ", "● ●  ", "● ● ●")
 HINT = "click CanvasPanda to show or hide its thinking  ·  Esc to stop  ·  /help"
 MENU_HINT = "Up and Down to choose  ·  Enter to run  ·  Tab to fill in  ·  Esc to clear"
+CHOICE_HINT = "Up and Down to choose  ·  Enter or click to pick  ·  type to search  ·  Esc to cancel"
 PLACEHOLDER = "Message CanvasPanda"
 SHORT = 20  # a window with fewer rows than this has no panda
 
@@ -114,11 +116,13 @@ class Panda(Static):
 
 
 class Menu(Static):
-    """The commands that fit what is typed after a "/", above the box."""
+    """Above the box: the commands that fit what is typed after a "/", or the
+    `choices` of a question."""
 
     def __init__(self, commands: list[tuple[str, str]]) -> None:
         super().__init__(id="menu")
         self.commands = commands
+        self.choices: list[tuple[str, str]] = []
         self.matches: list[tuple[str, str]] = []
         self.chosen = 0
         self.first = 0  # the first one shown, when they don't all fit
@@ -129,7 +133,15 @@ class Menu(Static):
         typed = typed.lower()
         self.matches = [c for c in self.commands if c[0].startswith(typed)] if (
             typed.startswith("/")) else []
+        if self.choices:
+            self.matches = [c for c in self.choices if typed in c[0].lower()]
         self.chosen = self.first = 0
+        self.draw()
+
+    def offer(self, choices: list[tuple[str, str]], chosen: int = 0) -> None:
+        self.choices = choices
+        self.match("")
+        self.chosen = chosen
         self.draw()
 
     def move(self, direction: int) -> None:
@@ -140,7 +152,7 @@ class Menu(Static):
         self.display = bool(self.matches)
         rows = max(3, self.app.size.height - 14)  # leave some of the chat in view
         self.first = max(self.chosen - rows + 1, min(self.first, self.chosen))
-        width = max(len(name) for name, _ in self.commands) + 2
+        width = max(len(name) for name, _ in self.choices or self.commands) + 2
         text = Text(no_wrap=True, overflow="ellipsis")
         for n, (name, what) in list(enumerate(self.matches))[self.first:self.first + rows]:
             chosen = n == self.chosen
@@ -161,8 +173,22 @@ class Entry(Vertical):
     """One entry in the chat."""
 
 
+class Link(Static):
+    """Opens a web page when clicked."""
+
+    def __init__(self, text: str, url: str) -> None:
+        super().__init__(plain(text), markup=False, classes="link")
+        self.url = url
+
+    def on_click(self) -> None:
+        try:
+            webbrowser.open(self.url)
+        except (OSError, webbrowser.Error):
+            pass  # the address is shown below it
+
+
 class Name(Static):
-    """The "CanvasPanda" over an answer: click it to show or hide the thinking."""
+    """A title to click: shows or hides what is under it."""
 
     def on_click(self) -> None:
         self.parent.toggle()
@@ -220,6 +246,26 @@ class Answer(Entry):
                          label(f"Done in {time_taken}", "dim"))
 
 
+class Fold(Vertical):
+    """A note whose lines can be hidden. They start shown."""
+
+    def __init__(self, title: str, lines: list[Static]) -> None:
+        self.title = title
+        self.name_line = Name("", markup=False, classes="name")
+        self.lines = Vertical(*lines, classes="lines")
+        super().__init__(self.name_line, self.lines)
+        self._draw_name()
+
+    def _draw_name(self) -> None:
+        self.name_line.update(Text(f"● {plain(self.title)}", f"bold {WHITE}").append(
+            "  ▼ hide" if self.lines.display else "  ► show", DIM))
+
+    def toggle(self) -> None:
+        self.lines.display = not self.lines.display
+        self._draw_name()
+        self.app.keep_in_view(self, self.lines.display)
+
+
 class ChatApp(App):
     ENABLE_COMMAND_PALETTE = False
     VERTICAL_BREAKPOINTS = [(0, "-short"), (SHORT, "-tall")]
@@ -253,6 +299,9 @@ class ChatApp(App):
     .you Static {{ width: auto; max-width: 75%; color: {WHITE}; text-style: bold; }}
     .name {{ width: auto; }}
     .name:hover {{ background: #2a2a2a; }}
+    Fold, .lines {{ height: auto; }}
+    .link {{ width: auto; margin: 1 0 0 2; color: {WHITE}; text-style: bold underline; }}
+    .link:hover {{ background: #2a2a2a; }}
     .steps {{ height: auto; padding-left: 2; margin-bottom: 1; }}
     .thought {{ color: {DIM}; text-style: italic; }}
     .tool, .detail {{ color: {GREY}; }}
@@ -341,7 +390,8 @@ class ChatApp(App):
             line.append(DOTS[int(time.monotonic() * 2.5) % len(DOTS)] + "  ", WHITE)
             line.append(plain(status), GREY)
         self._set("#status", line)
-        self._set("#hint", Text(MENU_HINT if self.menu.display else HINT,
+        self._set("#hint", Text(CHOICE_HINT if self.menu.choices else
+                                MENU_HINT if self.menu.display else HINT,
                                 no_wrap=True, overflow="ellipsis"))
 
         about = Text(no_wrap=True, overflow="ellipsis")
@@ -357,8 +407,8 @@ class ChatApp(App):
             self.shown[selector] = text.plain
             self.query_one(selector, Static).update(text)
 
-    def keep_in_view(self, answer: Answer, opened: bool) -> None:
-        """After a click: don't let the opened thinking push its title away."""
+    def keep_in_view(self, answer: Answer | Fold, opened: bool) -> None:
+        """After a click: don't let what opened push its title away."""
         if opened:
             self._read_back()
             self.call_after_refresh(self.chat.scroll_to_widget, answer.name_line, animate=False)
@@ -394,34 +444,47 @@ class ChatApp(App):
         await (await self._answer()).finish(text, time_taken)
         self.answer = None
 
-    async def show_note(self, title: str, lines: list[tuple[str, str]]) -> None:
+    async def show_note(self, title: str, lines: list[tuple[str, str]],
+                        folds: bool = False) -> None:
         """A bold title, and lines as (text, CSS class)."""
         self.answer = None
         if self.notes is None:
             self.notes = Entry()
             await self.chat.mount(self.notes)
-        await self.notes.mount(label("● " + title, "title"),
-                               *(label(text, css) for text, css in lines))
+        shown = [label(text, css) for text, css in lines]
+        if folds:
+            await self.notes.mount(Fold(title, shown))
+        else:
+            await self.notes.mount(label("● " + title, "title"), *shown)
 
     async def show_question(self, title: str, text: str, prompt: str, error: str,
-                            secret: bool, answers: queue.Queue) -> None:
-        lines = [label("● " + title, "title"), label(text, "detail")]
+                            secret: bool, link: tuple[str, str] | None,
+                            choices: list[tuple[str, str]], chosen: int,
+                            answers: queue.Queue) -> None:
+        lines: list[Static] = [label("● " + title, "title")]
+        if link:
+            lines += [Link(*link), label(link[1] + "\n", "dim")]
+        lines.append(label(text, "detail"))
         if error:
             lines.append(label("! " + error, "problem"))
-        entry = Entry(*lines, label(prompt + ":", "detail"))
+        if prompt:
+            lines.append(label(prompt + ":", "detail"))
+        entry = Entry(*lines)
         await self.chat.mount(entry)
         self.question, self.question_entry = answers, entry
         self.draft = self.box.value
         self.box.value = ""
         self.box.password = secret
         self.box.placeholder = "Paste it here (Esc to cancel)" if secret else (
-            "Type your answer (Esc to cancel)")
+            "Type to search" if choices else "Type your answer (Esc to cancel)")
+        self.menu.offer(choices, chosen)
         self._follow_newest()
 
     async def _close_question(self, answer: str | None) -> None:
         """Send the answer. The question disappears from the chat."""
         answers, entry = self.question, self.question_entry
         self.question = self.question_entry = None
+        self.menu.offer([])
         self.box.value, self.draft = self.draft, ""
         self.box.password = False
         self.box.placeholder = PLACEHOLDER
@@ -449,7 +512,9 @@ class ChatApp(App):
             pass
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        if self.question or event.value == self.recalled_text:
+        if self.menu.choices:
+            self.menu.match(event.value)
+        elif self.question or event.value == self.recalled_text:
             self.menu.match("")
         else:
             self.recalled_text = ""
@@ -461,11 +526,15 @@ class ChatApp(App):
 
     def action_fill_in(self) -> None:
         """Tab: put the chosen command in the box, without running it."""
-        if self.menu.display:
+        if self.menu.display and not self.menu.choices:
             self.box.value = self.menu.matches[self.menu.chosen][0]
             self.box.cursor_position = len(self.box.value)
 
     async def run_chosen(self) -> None:
+        if self.menu.choices:
+            picked = self.menu.choices.index(self.menu.matches[self.menu.chosen])
+            await self._close_question(str(picked))
+            return
         name = self.menu.matches[self.menu.chosen][0]
         if name.endswith(" "):  # it needs something typed after it
             self.action_fill_in()
@@ -473,6 +542,10 @@ class ChatApp(App):
             await self._send(name)
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self.menu.choices:
+            if self.menu.matches:
+                await self.run_chosen()
+            return
         # The menu can be a moment behind when a whole command is pasted.
         fits = self.menu.display and self.menu.matches[self.menu.chosen][0].startswith(
             event.value.lower())

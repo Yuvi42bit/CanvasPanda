@@ -12,7 +12,7 @@ from rich.console import Console
 from textual import events
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from canvaspanda import api, brain, chat, cli, config, keys, models, ui, updater
+from canvaspanda import api, brain, chat, cli, config, keys, llama, models, provider, ui, updater
 from canvaspanda.brain import DEFAULT_MODEL, BrainError
 
 LOG = {"added": [], "updated": [], "removed": [], "unchanged_count": 1, "errors": [],
@@ -25,9 +25,10 @@ class AppTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.typed, self.asked = [], []
+        self.typed, self.asked, self.links = [], [], []
 
-        def ask(title, text, label, error="", secret=False):
+        def ask(title, text, label, error="", secret=False, link=None):
+            self.links.append(link and link[1])
             self.asked.append(label.split(",")[0].split(" (")[0])
             answer = self.typed.pop(0)
             if isinstance(answer, type):
@@ -43,12 +44,20 @@ class AppTest(unittest.TestCase):
 
         self.key_check = mock.Mock(side_effect=lambda key: key == "good-key")
         self.balance = mock.Mock(return_value=5.0)
-        self.browser = mock.Mock()
+        self.picks = []  # what is chosen from each list, by name
+
+        def choose(title, text, options, chosen=0):
+            self.asked.append(title)
+            pick = self.picks.pop(0)
+            if isinstance(pick, type):
+                raise pick
+            return [name for name, _ in options].index(pick)
+
         screen = Console(file=io.StringIO())
         for target, name, new in (
             (config, "DATA_DIR", Path(folder.name)), (keys, "ask", ask), (models, "ask", ask),
             (keys, "check_api_key", self.key_check), (keys, "get_balance", self.balance),
-            (api.CanvasClient, "get", get), (keys.webbrowser, "open", self.browser),
+            (api.CanvasClient, "get", get), (provider, "choose", choose), (provider, "ask", ask),
             (ui, "console", screen),
         ):
             patcher = mock.patch.object(target, name, new)
@@ -65,29 +74,23 @@ class AppTest(unittest.TestCase):
 
 
 class KeysTest(AppTest):
-    def test_first_run_asks_for_everything_and_saves_it(self):
-        self.typed = ["typo.edu", "good", "x.edu/courses", "", "bad", "good", "bad-key", "good-key"]
-        keys.ensure_linked()
+    def test_setup_asks_only_for_canvas_with_a_link_to_it(self):
+        self.typed = ["typo.edu", "good", "x.edu/courses", "", "bad", "good"]
+        keys.ensure_canvas()
         self.assertEqual(self.typed, [])
-        self.browser.assert_called_once_with("https://x.edu/profile/settings")
-        self.assertEqual(self.saved(), ("https://x.edu", "good", "good-key"))
-        self.asked.clear()
-        keys.ensure_linked()  # the next run
-        self.assertEqual(self.asked, [])
-
-    def test_canvas_stays_saved_if_you_quit_before_the_other_key(self):
-        self.typed = ["x.edu", "good", KeyboardInterrupt]
-        with self.assertRaises(KeyboardInterrupt):
-            keys.ensure_linked()
+        self.assertEqual(self.links[-1], "https://x.edu/profile/settings")
         self.assertEqual(self.saved(), ("https://x.edu", "good", ""))
+        self.asked.clear()
+        keys.ensure_canvas()  # the next run
+        self.assertEqual(self.asked, [])
 
     def test_bad_key_is_asked_for_but_not_when_offline(self):
         self.link(key="expired")
         self.typed = ["good-key"]
-        keys.ensure_linked()
+        keys.ensure_openrouter()
         self.assertEqual(self.asked, ["Paste your key"])
         self.key_check.side_effect = BrainError("offline")
-        keys.ensure_linked()
+        keys.ensure_openrouter()
         self.assertEqual(len(self.asked), 1)
         self.typed = ["unchecked"]  # a key pasted while offline is still saved
         keys.link_openrouter("why")
@@ -97,24 +100,109 @@ class KeysTest(AppTest):
         self.link()
         self.balance.side_effect = [0.0, 0.1, 5.0]
         self.typed = ["", ""]
-        keys.ensure_linked()
+        keys.ensure_openrouter()
         self.assertEqual(self.balance.call_count, 3)
         self.balance.side_effect = [0.0]
         self.typed = ["skip"]
-        keys.ensure_linked()
+        keys.ensure_openrouter()
 
     def test_key_command_changes_both(self):
         self.link(token="old-token-that-is-long", key="old-key-that-is-long")
         self.typed = ["", "good", "good-key"]
-        self.assertTrue(keys.key_command())
+        self.assertTrue(keys.key_command(openrouter=True))
         self.assertEqual(self.saved(), ("https://x.edu", "good", "good-key"))
         self.assertNotIn("old-token-that-is-long", self.screen.getvalue())
 
     def test_key_command_keeps_what_you_skip(self):
         self.link()
         self.typed = ["", "", ""]
-        self.assertFalse(keys.key_command())
+        self.assertFalse(keys.key_command(openrouter=True))
         self.assertEqual(self.saved(), ("https://x.edu", "good", "good-key"))
+
+    def test_key_command_leaves_openrouter_out_when_it_is_not_used(self):
+        self.link()
+        self.typed = ["", ""]
+        keys.key_command(openrouter=False)
+        self.key_check.assert_not_called()
+        self.assertNotIn("OpenRouter", self.screen.getvalue())
+
+
+class ProviderTest(AppTest):
+    """Choosing between OpenRouter and a model on this computer."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = config.DATA_DIR / "models"
+        self.folder.mkdir()
+        for name, size in (("Big.gguf", 60), ("mmproj-Big.gguf", 60), ("tiny.gguf", 1),
+                           ("Split-00001-of-00002.gguf", 60), ("Split-00002-of-00002.gguf", 60)):
+            with open(self.folder / name, "wb") as file:
+                file.truncate(size * 1_000_000)
+        self.started = []
+
+        def start(model, on_progress=None):
+            self.started.append(Path(model).name)
+            return llama._Running(mock.Mock(), model, "http://127.0.0.1:1", "k",
+                                  "Vulkan · Card", True)
+
+        def find(on_progress):
+            llama.save_state(folders=[str(self.folder)], server="llama-server")
+
+        for name, new in (("start", start), ("find", mock.Mock(side_effect=find)),
+                          ("stop", mock.Mock())):
+            patcher = mock.patch.object(llama, name, new)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_first_choice_llama_never_touches_openrouter(self):
+        self.picks = ["Llama", "Big"]
+        made = provider.connect()
+        self.assertTrue(made.local)
+        self.assertEqual(self.started, ["Big.gguf"])
+        self.assertEqual(self.typed + self.links, [])
+        self.key_check.assert_not_called()
+        self.balance.assert_not_called()
+        self.assertEqual(provider.label(), "Big on this computer")
+        provider.connect()  # the next run asks nothing
+        self.assertEqual(len(self.asked), 2)
+
+    def test_first_choice_openrouter_asks_for_its_key_once(self):
+        self.picks, self.typed = ["OpenRouter"], ["good-key"]
+        self.assertFalse(provider.connect().local)
+        self.assertEqual(self.key_check.call_count, 1)
+        self.assertEqual(self.links, [brain.KEYS_URL])
+
+    def test_an_old_setup_stays_on_openrouter(self):
+        self.link()
+        self.assertEqual(provider.current(), "openrouter")
+        provider.connect()
+        self.assertEqual(self.asked, [])
+
+    def test_escape_keeps_the_old_choice(self):
+        self.link()
+        self.picks = ["Llama", KeyboardInterrupt]
+        with self.assertRaises(KeyboardInterrupt):
+            provider.choose_provider()
+        self.assertEqual(provider.current(), "openrouter")
+
+    def test_model_list_and_search_again(self):
+        self.picks = ["Llama", "Search again", "Split"]
+        provider.choose_provider()
+        self.assertEqual(llama.find.call_count, 2)
+        self.assertEqual([(m.name, m.size) for m in llama.models()],
+                         [("Big", 60_000_000), ("Split", 120_000_000)])
+
+    def test_switching_in_the_chat(self):
+        self.link()
+        console = cli.Console()
+        console.agent = mock.Mock()
+        self.picks = ["Llama", "Big"]
+        console.command("/provider")
+        self.assertTrue(console.agent.use_brain.call_args.args[0].local)
+        self.picks = ["OpenRouter"]
+        console.command("/provider")
+        self.assertFalse(console.agent.use_brain.call_args.args[0].local)
+        llama.stop.assert_called_once()
 
 
 class ConsoleTest(AppTest):
@@ -122,6 +210,7 @@ class ConsoleTest(AppTest):
         super().setUp()
         self.console = cli.Console()
         self.console.agent = self.agent = mock.Mock()
+        self.agent.brain.local = False
         self.console._read_last_synced = lambda: None
 
     def drawn(self):
@@ -157,6 +246,7 @@ class ConsoleTest(AppTest):
         self.typed = ["good-key"]
         self.agent.chat.side_effect = [BrainError("no", 401), {"reply": "hi"}]
         self.console.answer("hello")
+        self.assertEqual(self.asked, ["Paste your key"])
         self.assertEqual(self.agent.use_brain.call_args.args[0].api_key, "good-key")
         self.assertEqual(self.agent.chat.call_args.args[0], "hello")
 
@@ -183,7 +273,7 @@ class ConsoleTest(AppTest):
         self.agent.chat = chat
         with ui.shown_by(self.console):
             self.console.do(lambda: self.console.answer("slow"))
-            self.assertEqual(self.drawn()[-1], ("note", ("Stopped", [])))
+            self.assertEqual(self.drawn()[-1], ("note", ("Stopped", [], False)))
             self.console.do(lambda: self.console.answer("fast"))
         self.assertEqual(self.drawn()[-1][1][0], "ok")
         self.assertFalse(self.console.stop())
@@ -254,6 +344,56 @@ class WindowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((self.app.box.value, self.app.box.password), ("hi", False))
             self.assertEqual(self.app.sent, [])  # Up must not bring a key back
             self.assertEqual(len(self.app.query(chat.Entry)), 0)
+
+    async def ask(self, pilot, *question, choose=False):
+        answers = []
+        call = self.console.choose if choose else self.console.ask
+        threading.Thread(target=lambda: answers.append(call(*question)), daemon=True).start()
+        await self.wait(pilot, lambda: self.app.question)
+        await pilot.pause()
+        return answers
+
+    async def test_choose_from_a_list(self):
+        options = [("Gemma 4B", "2.5 GB"), ("Qwen 8B", "5 GB"), ("Qwen 14B", "9 GB")]
+        for keys_pressed, expected in ((["enter"], 1), (["down", "enter"], 2),
+                                       ([*"14b", "enter"], 2), ([*"zzz", "enter"], None)):
+            async with chat.ChatApp(self.console).run_test(size=(90, 30)) as pilot:
+                self.app = pilot.app
+                answers = await self.ask(pilot, "Choose", "Why", options, 1, choose=True)
+                self.assertEqual(len(self.app.menu.matches), 3)
+                for key in keys_pressed:
+                    await pilot.press(key)
+                    await pilot.pause()
+                if expected is None:
+                    self.assertTrue(self.app.question)
+                    continue
+                await self.wait(pilot, lambda: answers)
+                self.assertEqual(answers, [expected])
+                self.assertFalse(self.app.menu.display)
+
+    async def test_click_a_choice_and_a_link(self):
+        async with self.app.run_test(size=(90, 30)) as pilot:
+            answers = await self.ask(pilot, "Choose", "Why", [("A", ""), ("B", "")], 0, choose=True)
+            await pilot.click(self.app.menu, offset=(6, 1))
+            await self.wait(pilot, lambda: answers)
+            self.assertEqual(answers, [1])
+            await self.ask(pilot, "Key", "Why", "Paste", "", True, ("Click here", "https://x.edu/a"))
+            with mock.patch.object(chat.webbrowser, "open") as browser:
+                await pilot.click(chat.Link)
+            browser.assert_called_once_with("https://x.edu/a")
+            self.assertTrue(self.app.question)
+
+    async def test_click_hides_what_was_learned(self):
+        async with self.app.run_test(size=(90, 30)) as pilot:
+            self.console._show_learned([{"class": "Bio", "action": "add", "fact": "Labs on Friday"}])
+            await self.wait(pilot, lambda: self.app.query(chat.Fold))
+            await pilot.pause()
+            fold = self.app.query_one(chat.Fold)
+            self.assertTrue(fold.lines.display)
+            await pilot.click(fold.name_line)
+            self.assertFalse(fold.lines.display)
+            await pilot.click(fold.name_line)
+            self.assertTrue(fold.lines.display)
 
     async def test_command_menu(self):
         sent = self.console.submit = mock.Mock()
@@ -341,6 +481,7 @@ class ModelTest(AppTest):
     def test_choose_in_chat_and_go_back(self):
         console = cli.Console()
         console.agent = agent = mock.Mock()
+        agent.brain.local = False
         self.typed = ["acme/toolless", "smart 2", "y"]
         console.command("/model")
         self.assertEqual(agent.use_brain.call_args.args[0].model, "acme/smart-2")

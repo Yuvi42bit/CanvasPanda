@@ -48,6 +48,8 @@ def seed(conn):
 
 
 class ScriptedBrain:
+    context_chars = None
+
     def __init__(self, *answers):
         self.answers, self.seen = list(answers), []
 

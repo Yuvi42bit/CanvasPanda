@@ -7,7 +7,7 @@
 #      if it isn't there yet.
 #   2. Installs CanvasPanda from GitHub and puts the canvaspanda command on your PATH. If you
 #      have no Python 3.11 or newer, uv downloads a private copy just for CanvasPanda.
-#   3. Starts CanvasPanda, which asks for your Canvas token and OpenRouter key.
+#   3. Starts CanvasPanda, which asks for your Canvas token and which AI to use.
 # Run it again any time to update.
 #
 # Options, set before running:

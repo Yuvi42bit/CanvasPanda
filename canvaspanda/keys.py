@@ -6,8 +6,6 @@ apikey.txt, as soon as each one is accepted.
 
 from __future__ import annotations
 
-import webbrowser
-
 from . import api, config
 from .brain import CREDITS_URL, KEYS_URL, BrainError, check_api_key, get_balance
 from .ui import ask, bullet, clean, flashing
@@ -16,22 +14,19 @@ LOW_BALANCE = 0.25  # dollars
 EXPIRED = "It may have expired or been deleted."
 
 
-def is_set_up() -> bool:
-    return _has_canvas() and bool(config.get_api_key())
-
-
 def _has_canvas() -> bool:
     return bool(config.get("CANVAS_BASE_URL") and config.get("CANVAS_API_TOKEN"))
 
 
-def ensure_linked() -> None:
-    """Ask for whatever is missing or no longer valid.
-
-    An expired Canvas token is noticed by the sync that follows.
-    """
+def ensure_canvas() -> None:
+    """Ask for the Canvas token if there is none. The next sync notices an expired one."""
     if not _has_canvas():
         link_canvas("CanvasPanda needs an access token to read your classes.",
                     config.get("CANVAS_BASE_URL"))
+
+
+def ensure_openrouter() -> None:
+    """Ask for the OpenRouter key if it is missing or no longer valid."""
     key = config.get_api_key()
     if not key:
         link_openrouter("CanvasPanda needs an OpenRouter key to reach its AI model.")
@@ -61,19 +56,17 @@ def link_canvas(reason: str, address: str = "", can_keep: bool = False) -> bool:
             "Link your Canvas account",
             f"{reason}\n\n"
             "To get an access token:\n"
-            f"  1. Open {page} and sign in.\n"
+            "  1. Open the link above and sign in.\n"
             "  2. Under Approved Integrations, click + New Access Token.\n"
             "  3. Give it any purpose, click Generate Token and copy the token.\n"
             f"  4. Paste it below. It is saved on this computer in {config.DATA_DIR / '.env'}\n\n"
             "It works like a password, so don't share it.",
-            "Paste your token, or press Enter to " + ("keep the current one" if can_keep
-                                                       else "open that page"),
-            error, secret=True,
+            "Paste your token" + (", or press Enter to keep the current one" if can_keep else ""),
+            error, secret=True, link=("Click here to open your Canvas settings", page),
         )
         if not token:
             if can_keep:
                 return False
-            webbrowser.open(page)
             continue
         try:
             with flashing("Checking your token"):
@@ -121,18 +114,16 @@ def link_openrouter(reason: str, can_keep: bool = False) -> bool:
             "Connect the AI",
             f"{reason}\n\n"
             "To get a key:\n"
-            f"  1. Open {KEYS_URL} and sign in, or make an account.\n"
+            "  1. Open the link above and sign in, or make an account.\n"
             "  2. Click Create API Key and copy the key. It starts with sk-or-\n"
             f"  3. Paste it below. It is saved on this computer in {config.DATA_DIR / 'apikey.txt'}\n\n"
             "What the bot reads to answer you is sent to OpenRouter and the AI model.",
-            "Paste your key, or press Enter to " + ("keep the current one" if can_keep
-                                                     else "open that page"),
-            error, secret=True,
+            "Paste your key" + (", or press Enter to keep the current one" if can_keep else ""),
+            error, secret=True, link=("Click here to open your OpenRouter keys", KEYS_URL),
         )
         if not key:
             if can_keep:
                 return False
-            webbrowser.open(KEYS_URL)
             continue
         try:
             with flashing("Checking your key"):
@@ -158,28 +149,34 @@ def check_balance(key: str) -> None:
             return
         answer = ask(
             "Your OpenRouter balance is " + ("empty" if left <= 0 else f"low: ${left:.2f} left"),
-            f"The AI can't answer without credits. Add some at {CREDITS_URL}",
+            "The AI can't answer without credits.",
             "Press Enter to check again, or type skip",
+            link=("Click here to add credits", CREDITS_URL),
         )
         if answer.lower() == "skip":
             return
 
 
-def key_command() -> bool:
-    """Show both keys and offer to change them. Returns whether anything changed."""
+def key_command(openrouter: bool) -> bool:
+    """Show the keys in use and offer to change them. Returns whether anything changed.
+
+    Without `openrouter`, only the Canvas token.
+    """
     address, token = config.get("CANVAS_BASE_URL"), config.get("CANVAS_API_TOKEN")
     key = config.get_api_key()
     with flashing("Checking your keys"):
-        canvas_state, key_state = _canvas_state(address, token), _key_state(key)
+        canvas_state = _canvas_state(address, token)
+        key_state = _key_state(key) if openrouter else ""
     bullet("Canvas", f"{address or 'no address'}, token {_mask(token)}, {canvas_state}")
-    bullet("OpenRouter", f"key {_mask(key)}, {key_state}")
+    if openrouter:
+        bullet("OpenRouter", f"key {_mask(key)}, {key_state}")
 
     new_address = _ask_address(current=address)
     keep_token = bool(token) and new_address == address
     canvas_changed = link_canvas(f"Your current token is {_mask(token)}, {canvas_state}.",
                                  new_address, can_keep=keep_token)
-    key_changed = link_openrouter(f"Your current key is {_mask(key)}, {key_state}.",
-                                  can_keep=bool(key))
+    key_changed = openrouter and link_openrouter(
+        f"Your current key is {_mask(key)}, {key_state}.", can_keep=bool(key))
     if not (canvas_changed or key_changed):
         bullet("Nothing changed")
     return canvas_changed or key_changed

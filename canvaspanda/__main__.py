@@ -10,6 +10,7 @@ USAGE = f"""CanvasPanda {__version__} - a homework assistant for Canvas
   canvaspanda update     update to the newest version
   canvaspanda version    show the version
   canvaspanda model      choose the AI model
+  canvaspanda provider   choose OpenRouter, or Llama on this computer
   canvaspanda key        show or change your Canvas token and OpenRouter key"""
 
 
@@ -26,12 +27,16 @@ def main() -> int:
         from .updater import update
 
         return update()
-    if name == "model" or command == "key":
-        from .keys import key_command
-        from .models import model_command
+    if name == "model" or command in ("key", "provider"):
+        from . import keys, provider
 
         try:
-            model_command(argument) if name == "model" else key_command()
+            if command == "provider" or (name == "model" and not provider.current()):
+                provider.choose_provider()
+            elif name == "model":
+                provider.change_model(argument)
+            else:
+                keys.key_command(openrouter=provider.current() == provider.OPENROUTER)
         except (KeyboardInterrupt, EOFError):
             print("Stopped.")
         return 0
