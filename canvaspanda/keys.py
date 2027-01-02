@@ -56,10 +56,12 @@ def link_canvas(reason: str, address: str = "", can_keep: bool = False) -> bool:
             "Link your Canvas account",
             f"{reason}\n\n"
             "To get an access token:\n"
-            "  1. Open the link above and sign in.\n"
-            "  2. Under Approved Integrations, click + New Access Token.\n"
-            "  3. Give it any purpose, click Generate Token and copy the token.\n"
-            f"  4. Paste it below. It is saved on this computer in {config.DATA_DIR / '.env'}\n\n"
+            "  1. Go to Canvas in your web browser, not the Canvas app, and sign in.\n"
+            "  2. Click Account, then Settings. The link above goes straight there.\n"
+            "  3. Scroll down to Approved Integrations and click + New Access Token.\n"
+            "  4. Type any purpose, like CanvasPanda, and click Generate Token.\n"
+            "  5. Copy the token right away, as Canvas shows it only once.\n"
+            f"  6. Paste it below. It is saved on this computer in {config.DATA_DIR / '.env'}\n\n"
             "It works like a password, so don't share it.",
             "Paste your token" + (", or press Enter to keep the current one" if can_keep else ""),
             error, secret=True, link=("Click here to open your Canvas settings", page),
