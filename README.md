@@ -19,32 +19,61 @@ You don't need Python or admin rights. From then on, type `canvaspanda` in any t
 uv tool install https://github.com/Yuvi42bit/CanvasPanda/archive/refs/heads/main.zip
 ```
 
-The first run asks for your Canvas address, a Canvas access token, and an
-[OpenRouter key](https://openrouter.ai/keys) (your OpenRouter account needs some credit).
-If either one expires or stops working, CanvasPanda asks for a new one.
+The first run asks for your Canvas address and a Canvas access token, then which AI to
+use: OpenRouter, or Llama on your own computer. If a token or key in use stops working,
+CanvasPanda asks for a new one.
 
 | | |
 |---|---|
 | `canvaspanda` | open CanvasPanda |
 | `canvaspanda update` | update to the newest version |
 | `canvaspanda version` | show the version |
+| `canvaspanda provider` | choose OpenRouter, or Llama on this computer |
 | `canvaspanda model` | choose the AI model |
 | `canvaspanda key` | show or change your Canvas token and OpenRouter key |
+
+## Choosing the AI
+
+Change it any time with `/provider`.
+
+- **OpenRouter** runs online and gives better answers. It needs an
+  [OpenRouter key](https://openrouter.ai/keys) and some credit, and only asks for them
+  when you choose it.
+- **Llama** runs a model on your own computer with
+  [llama.cpp](https://github.com/ggml-org/llama.cpp), for free. Made for Windows for now.
+
+For Llama, you need llama.cpp (its Vulkan build, to use your graphics card) and at least
+one chat model as a `.gguf` file. Choose Llama, and CanvasPanda finds both, lists your
+models, and starts the one you pick. You don't need to start llama.cpp yourself. It says
+what the model runs on: if that is `processor only`, it isn't using your graphics card.
+If you download another model later, `/model` and then **Search again** finds it.
+
+Small models make more mistakes and can miss homework, so use the biggest one that fits
+your graphics card.
 
 ## Commands in the app
 
 | | |
 |---|---|
 | `/sync` | check Canvas for anything new (also happens every time you open it) |
+| `/todo` | show today's calendar: to-dos, reminders and what is due |
 | `/notes` | show what is marked done and every note |
 | `/classes` | show what it has learned about each class; `/classes forget 3` deletes number 3 |
 | `/clear` | start a new conversation |
-| `/model` | choose the AI model; `/model default` goes back to the standard one |
+| `/provider` | choose OpenRouter, or Llama on this computer |
+| `/model` | choose the AI model; `/model default` goes back to the standard OpenRouter one |
 | `/key` | show or change your Canvas token and OpenRouter key |
 | `/exit` | quit |
 
-Click **CanvasPanda** above an answer to show or hide its thinking. Press Esc to stop
+Click **CanvasPanda** above an answer to show or hide its thinking, or a class or
+"Learned about your classes" to hide what is under it. Press Esc to stop
 it, and select text with the mouse and press Ctrl+C to copy it.
+
+## Calendar
+
+Ask for what you want on it: "remind me at 5 PM to print my lab", or "help me plan my
+week". A plan is only added after you say yes. Canvas due dates show up by themselves.
+Reminders only appear while CanvasPanda is open.
 
 ## Class profiles
 
@@ -57,19 +86,20 @@ whenever it looks something up in that class.
 ## Your data
 
 Everything is in `.canvaspanda` in your home folder. Don't share it: it holds your
-Canvas token, your OpenRouter key and your scores.
+Canvas token, your OpenRouter key if you added one, and your scores.
 
 | File | Contents |
 |---|---|
 | `sync.db` | what Canvas has, plus the original PDFs |
 | `parsed.db` | the same, plus the text of the PDFs |
 | `brief.db` | names and dates only, for the bot's system prompt |
-| `sqlbot.db` | done, priority, tags and a note for each assignment and announcement, and the class profiles |
+| `sqlbot.db` | done, priority, tags and a note for each assignment and announcement, the class profiles, and the calendar |
 
 Syncing never replaces your flags or notes; it only marks work done once, when Canvas
 first shows it as submitted. `sqlbot.db` is the only file a sync can't rebuild.
-CanvasPanda only reads from Canvas. What the bot reads to answer you is sent to
-OpenRouter and the AI model, and so are the newest posts of a class when it studies them.
+CanvasPanda only reads from Canvas. With OpenRouter, what the bot reads to answer you is
+sent to OpenRouter and the AI model, and so are the newest posts of a class when it
+studies them. With Llama, they stay on your computer.
 
 ## Development
 
