@@ -166,6 +166,28 @@ class ProviderTest(AppTest):
         provider.connect()  # the next run asks nothing
         self.assertEqual(len(self.asked), 2)
 
+    def test_label_says_where_it_really_runs(self):
+        def log(layers, gpu, cpu):
+            return (f"x: offloaded {layers}/33 layers to GPU\nx:  CPU_Mapped model buffer size =  {cpu} MiB\n"
+                    f"x:      Vulkan0 model buffer size =  {gpu} MiB")
+
+        for text, where, expected in (
+            (log(33, "4403.49", "281.81"), "Vulkan · Card", "GPU"),
+            (log(20, "2600.00", "1900.00"), "Vulkan · Card, 20 of 33 layers", "GPU + CPU"),
+            (log(33, "3000.00", "9000.00"), "Vulkan · Card", "GPU + CPU"),
+            ("", "processor only", "CPU"), ("", "Vulkan · Card", ""),
+        ):
+            self.assertEqual(llama._runs_on(text, where), expected)
+        config.save(CANVASPANDA_PROVIDER="llama")
+        llama.save_state(model="/m/Big.gguf")
+        process = mock.Mock()
+        process.poll.return_value = None
+        running = llama._Running(process, "/m/Big.gguf", "", "", "", True, "GPU")
+        with mock.patch.object(llama, "_running", running):
+            self.assertEqual(provider.label(), "Big running on GPU")
+            process.poll.return_value = 1  # it stopped
+            self.assertEqual(provider.label(), "Big on this computer")
+
     def test_first_choice_openrouter_asks_for_its_key_once(self):
         self.picks, self.typed = ["OpenRouter"], ["good-key"]
         self.assertFalse(provider.connect().local)

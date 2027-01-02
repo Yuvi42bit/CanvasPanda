@@ -39,6 +39,7 @@ CHARS_PER_TOKEN = 2.6      # on the low side, for dates, ids and JSON
 MIN_MODEL_BYTES = 50_000_000
 SEARCH_SECONDS = 90
 LOAD_SECONDS = 600
+MOSTLY_GPU = 0.4    # with less than this share on the CPU, it counts as GPU
 SKIPPED_FOLDERS = {
     "$recycle.bin", "windows", "programdata", "system volume information", "recovery",
     "node_modules", ".git", "__pycache__", "site-packages", "temp", "winsxs",
@@ -193,6 +194,7 @@ class _Running:
     key: str
     where: str       # "Vulkan · AMD Radeon RX 7600", or "processor only"
     has_tools: bool
+    runs_on: str = ""  # "GPU", "CPU" or "GPU + CPU"; "" if llama.cpp didn't say
 
 
 _running: _Running | None = None
@@ -243,6 +245,7 @@ def start(model: str, on_progress: Progress = lambda step: None) -> _Running:
             stop()
             raise
         _running.where = _where(state.get("device", ""))
+        _running.runs_on = _runs_on(_log(), _running.where)
         _running.has_tools = _has_tools(_running)
         return _running
 
@@ -296,6 +299,28 @@ def _where(device: str) -> str:
     if layers and layers[-1][0] != layers[-1][1]:
         return f"{device}, {layers[-1][0]} of {layers[-1][1]} layers"
     return device
+
+
+def _runs_on(log: str, where: str) -> str:
+    """Where the model was loaded, which is where its answers are worked out."""
+    if where == "processor only":
+        return "CPU"
+    layers = re.findall(r"offloaded (\d+)/(\d+) layers", log)
+    if not layers:
+        return ""
+    sizes = {"GPU": 0.0, "CPU": 0.0}
+    for name, size in re.findall(r"(\S+) model buffer size = +([\d.]+) MiB", log):
+        sizes["CPU" if re.match(r"CPU|AMX|BLAS|\w+_Host", name) else "GPU"] += float(size)
+    # Some models keep big parts on the CPU even with every layer "offloaded". A little
+    # always stays there.
+    split = layers[-1][0] != layers[-1][1] or sizes["CPU"] > MOSTLY_GPU * sum(sizes.values())
+    return "GPU + CPU" if split else "GPU"
+
+
+def runs_on() -> str:
+    """What the running model uses, or "" if none is running."""
+    running = _running
+    return running.runs_on if running and running.process.poll() is None else ""
 
 
 def _has_tools(running: _Running) -> bool:

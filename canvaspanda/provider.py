@@ -24,7 +24,8 @@ def current() -> str:
 def label() -> str:
     """The model in use, for the top of the window."""
     if current() == LLAMA:
-        return llama.name_of(llama.load_state().get("model", "")) + " on this computer"
+        name, device = llama.name_of(llama.load_state().get("model", "")), llama.runs_on()
+        return f"{name} running on {device}" if device else f"{name} on this computer"
     return current_model().split("/")[-1] if current() else "no AI chosen yet"
 
 
