@@ -97,6 +97,8 @@ def post_chat(request: ChatRequest) -> dict[str, Any]:
         agent = _conversations.get(conversation_id)
         if agent is None:  # conversations are kept in memory only
             raise HTTPException(404, "Unknown conversation; it may predate a restart")
+        if request.conversation_id is not None:  # a local model may have been stopped since
+            agent.use_brain(background_brain())
         return {"conversation_id": conversation_id, **agent.chat(request.message)}
     except BrainError as exc:
         raise HTTPException(502, str(exc)) from exc

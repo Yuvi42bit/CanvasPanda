@@ -106,6 +106,7 @@ class Brain:
         self.service = "Llama" if self.local else "OpenRouter"
         self.context_chars = context_chars
         self.on_progress: Callable[[str], None] = lambda step: None
+        self.on_error: Callable[[], None] = lambda: None  # before a BrainError is raised
         self.session = requests.Session()
         self.session.trust_env = not self.local  # a school's proxy can't reach this computer
         self.session.headers.update(
@@ -134,6 +135,15 @@ class Brain:
         tool_choice: str = "auto",
     ) -> dict[str, Any]:
         """Send messages as they are and return the model's message."""
+        try:
+            return self._complete(messages, tools, tool_choice)
+        except BrainError:
+            self.on_error()
+            raise
+
+    def _complete(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, tool_choice: str,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"model": self.model, "messages": messages}
         if tools:
             body.update(tools=tools, tool_choice=tool_choice)

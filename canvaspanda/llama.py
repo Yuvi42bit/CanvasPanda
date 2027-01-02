@@ -333,16 +333,21 @@ def _has_tools(running: _Running) -> bool:
 
 
 def brain(running: _Running) -> Brain:
-    return Brain(
+    """A Brain for a running model. Any error in it stops the model."""
+    made = Brain(
         running.key, name_of(running.model), local_url=running.url + "/v1/chat/completions",
         context_chars=int((CONTEXT - ANSWER_TOKENS) * CHARS_PER_TOKEN),
     )
+    made.on_error = lambda: stop(running)
+    return made
 
 
-def stop() -> None:
-    """End the running model, which frees its memory."""
+def stop(only: _Running | None = None) -> None:
+    """End the running model, which frees its memory. With `only`, not a newer one."""
     global _running
     with _lock:
+        if only and only is not _running:
+            return
         running, _running = _running, None
     if running and running.process.poll() is None:
         running.process.terminate()
@@ -352,8 +357,10 @@ def stop() -> None:
             running.process.kill()
 
 
-def is_running() -> bool:
-    return _running is not None and _running.process.poll() is None
+def runs(brain: Brain) -> bool:
+    """Whether the model behind a local Brain is still there, and not a newer one."""
+    running = _running
+    return bool(running) and running.key == brain.api_key and running.process.poll() is None
 
 
 def kill() -> None:

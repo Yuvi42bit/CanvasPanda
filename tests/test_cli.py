@@ -2,6 +2,7 @@
 
 import io
 import sys
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -225,6 +226,81 @@ class ProviderTest(AppTest):
         console.command("/provider")
         self.assertFalse(console.agent.use_brain.call_args.args[0].local)
         llama.stop.assert_called_once()
+
+
+class LlamaErrorTest(AppTest):
+    """An error from llama.cpp ends its process, which is a real one here."""
+
+    def running(self, key="k"):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return llama._Running(process, "/m/Big.gguf", "http://127.0.0.1:1", key, "", True)
+
+    def setUp(self):
+        super().setUp()
+        config.save(CANVASPANDA_PROVIDER="llama")
+        self.now = self.running()
+        patcher = mock.patch.object(llama, "_running", self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.brain = llama.brain(self.now)
+        self.console = cli.Console()
+        self.console.agent = mock.Mock(brain=self.brain)
+        self.console.agent.chat = lambda *args: self.brain.complete([])
+
+    def reply(self, status, lines=()):
+        made = mock.MagicMock(status_code=status, text="broken")
+        made.iter_lines.return_value = lines
+        made.json.side_effect = ValueError
+        return mock.patch.object(self.brain.session, "post", return_value=made)
+
+    def stopped(self):
+        return self.now.process.poll() is not None
+
+    def test_every_kind_of_error_stops_it(self):
+        for status, lines in ((500, ()), (400, ()), (200, [b'data: {"error": {"message": "x"}}']), (200, [])):
+            llama._running = self.now = self.running()
+            self.brain = llama.brain(self.now)
+            with self.subTest(status=status, lines=lines), self.reply(status, lines):
+                with self.assertRaises(brain.BrainError):
+                    self.brain.complete([])
+                self.assertTrue(self.stopped())
+
+    def test_the_chat_says_so_and_starts_it_again(self):
+        self.console.answer("hi")  # nothing listens at that address
+        self.assertTrue(self.stopped())
+        self.assertIn("Llama was stopped", " ".join(self.screen.getvalue().split()))
+        with mock.patch.object(self.console, "connect", return_value=False) as connect:
+            self.console.answer("hi")
+        connect.assert_called_once()
+
+    def test_stopping_an_answer_is_not_an_error(self):
+        self.brain.on_progress = mock.Mock(side_effect=KeyboardInterrupt)
+        piece = b'data: {"choices": [{"delta": {"content": "a"}}]}'
+        with self.reply(200, [piece]), self.assertRaises(KeyboardInterrupt):
+            self.brain.complete([])
+        self.assertFalse(self.stopped())
+
+    def test_an_old_error_leaves_a_newer_model_alone(self):
+        llama._running = self.running("new")
+        with self.assertRaises(brain.BrainError):
+            self.brain.complete([])
+        self.assertIsNone(llama._running.process.poll())
+        self.assertFalse(self.console._ai_works())
+
+    def test_learning_in_the_background(self):
+        def learn(made, on_class):
+            made.complete([])
+
+        with mock.patch.object(provider, "background_brain", lambda: llama.brain(self.now)), \
+                mock.patch.object(cli.profiles, "learn", learn):
+            self.console.working = True
+            self.console.learn()
+            self.assertFalse(self.stopped())  # an answer may be coming from it
+            self.console.working = False
+            self.console.learn()
+            self.assertTrue(self.stopped())
 
 
 class ConsoleTest(AppTest):

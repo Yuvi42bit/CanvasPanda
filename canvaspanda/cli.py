@@ -231,7 +231,7 @@ class Console:
 
     def _ai_works(self) -> bool:
         brain = self.agent.brain
-        return brain is not None and (not brain.local or llama.is_running())
+        return brain is not None and (not brain.local or llama.runs(brain))
 
     def check_stop(self) -> None:
         if self.stopping.is_set():
@@ -329,6 +329,14 @@ class Console:
                 return
             try:
                 brain = provider.background_brain()
+                stop = brain.on_error
+
+                def stop_unless_chatting() -> None:
+                    # The chat may be using it; if it is broken, the chat stops it.
+                    if not self.working and self.jobs.empty():
+                        stop()
+
+                brain.on_error = stop_unless_chatting
                 changes = profiles.learn(brain, on_class=wait_for_chat)
             except (BrainError, sqlite3.Error):
                 return
@@ -388,7 +396,9 @@ class Console:
                 reply = self.agent.chat(text, on_tool, on_message)["reply"]
         except BrainError as exc:
             if exc.status != 401 or provider.current() != provider.OPENROUTER:
-                bullet("The bot couldn't answer", str(exc))
+                stopped = provider.current() == provider.LLAMA and not self._ai_works()
+                bullet("The bot couldn't answer", f"{exc}" + (
+                    ". Llama was stopped. Your next message starts it again" if stopped else ""))
                 return
             link_openrouter(f"Your OpenRouter key no longer works. {EXPIRED}")
             if self.connect(checked=True):

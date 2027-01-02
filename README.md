@@ -44,7 +44,8 @@ Change it any time with `/provider`.
 
 For Llama, you need llama.cpp (its Vulkan build, to use your graphics card) and at least
 one chat model as a `.gguf` file. Choose Llama, and CanvasPanda finds both, lists your
-models, and starts the one you pick. You don't need to start llama.cpp yourself. The
+models, and starts the one you pick. You don't need to start llama.cpp yourself. If
+it has an error, CanvasPanda stops it, and your next message starts it again. The
 top of the window shows `running on GPU`, `CPU` or `GPU + CPU` (too big to fit on the
 graphics card, so slower).
 If you download another model later, `/model` and then **Search again** finds it.
