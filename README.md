@@ -100,14 +100,3 @@ first shows it as submitted. `sqlbot.db` is the only file a sync can't rebuild.
 CanvasPanda only reads from Canvas. With OpenRouter, what the bot reads to answer you is
 sent to OpenRouter and the AI model, and so are the newest posts of a class when it
 studies them. With Llama, they stay on your computer.
-
-## Development
-
-```
-pip install -e ".[server]"
-python -m unittest discover tests
-uvicorn canvaspanda.main:app
-```
-
-To release: set `__version__` in `canvaspanda/__init__.py` and merge to `main`. The
-installer and `canvaspanda update` both install from there.
