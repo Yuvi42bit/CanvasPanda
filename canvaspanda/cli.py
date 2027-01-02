@@ -12,7 +12,6 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from typing import Any, Callable, Iterator
-from urllib.parse import urlsplit
 
 from . import api, config, db, llama, planner, profiles, provider, ui
 from .agent import Agent
@@ -92,19 +91,6 @@ def _tool_detail(name: str, result: dict[str, Any]) -> str:
     if flags["note"]:
         parts.append(f"note: {flags['note']}")
     return ", ".join(parts)
-
-
-def _sites(annotations: Any) -> list[str]:
-    """The websites a web search found, each once."""
-    sites = []
-    for note in annotations if isinstance(annotations, list) else []:
-        try:
-            site = urlsplit(note["url_citation"]["url"]).hostname
-        except (KeyError, TypeError, ValueError):
-            continue
-        if site:
-            sites.append(clean(site).removeprefix("www."))
-    return list(dict.fromkeys(sites))
 
 
 def duration(seconds: float) -> str:
@@ -375,8 +361,6 @@ class Console:
             thoughts = [message.get("reasoning")]
             if message.get("tool_calls"):  # it goes on working, so this isn't the answer
                 thoughts.append(message.get("content"))
-            if sites := _sites(message.get("annotations")):
-                self.show("tool", f"Web search: {', '.join(sites)}")
             for thought in thoughts:
                 if isinstance(thought, str) and thought.strip():
                     self.show("thought", thought.strip())
