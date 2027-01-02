@@ -69,6 +69,13 @@ Click **CanvasPanda** above an answer to show or hide its thinking, or a class o
 "Learned about your classes" to hide what is under it. Press Esc to stop
 it, and select text with the mouse and press Ctrl+C to copy it.
 
+## Web search
+
+Ask it to look something up, or it searches by itself when a fact isn't on Canvas. It
+opens the best pages, picks the passages that fit your question, and links to them. This
+works with OpenRouter and Llama, is free, and uses [Haystack](https://haystack.deepset.ai)
+and [ddgs](https://github.com/deedy5/ddgs). What is due always comes from Canvas.
+
 ## Calendar
 
 Ask for what you want on it: "remind me at 5 PM to print my lab", or "help me plan my
@@ -99,4 +106,5 @@ Syncing never replaces your flags or notes; it only marks work done once, when C
 first shows it as submitted. `sqlbot.db` is the only file a sync can't rebuild.
 CanvasPanda only reads from Canvas. With OpenRouter, what the bot reads to answer you is
 sent to OpenRouter and the AI model, and so are the newest posts of a class when it
-studies them. With Llama, they stay on your computer.
+studies them. With Llama, they stay on your computer. Web searches go to search engines;
+CanvasPanda tells the AI to keep anything personal out of them.

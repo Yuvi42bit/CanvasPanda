@@ -11,12 +11,15 @@ license = "MIT"
 license-files = ["LICENSE"]
 dynamic = ["version"]
 dependencies = [
+    "ddgs-haystack>=2,<3",
+    "haystack-ai>=3.6,<4",
     "prompt_toolkit>=3.0.40",
     "pymupdf>=1.24.3",
     "python-dotenv>=1.0",
     "requests>=2.31",
     "rich>=13.7",
     "textual>=8,<9",
+    "trafilatura>=2",
     "tzdata; sys_platform == 'win32'",
 ]
 

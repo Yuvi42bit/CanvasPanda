@@ -7,6 +7,7 @@ time, so the window stays responsive.
 from __future__ import annotations
 
 import queue
+import re
 import sqlite3
 import threading
 import time
@@ -47,7 +48,8 @@ KEYS = [
 ]
 EXAMPLES = ["What homework do I have?", "What's new since last time?", "I finished part 1 of the essay",
             "Remember that my bio teacher never takes late work",
-            "Remind me at 5 PM to print my lab", "Help me plan my week"]
+            "Remind me at 5 PM to print my lab", "Help me plan my week",
+            "Look up when the AP Biology exam is"]
 TOOL_LABELS = {
     "search_items": "Search",
     "get_upcoming_work": "Upcoming work",
@@ -57,6 +59,8 @@ TOOL_LABELS = {
     "update_class_profile": "Update class profile",
     "get_calendar": "Calendar",
     "update_calendar": "Update calendar",
+    "web_search": "Web search",
+    "read_web_page": "Read web page",
 }
 
 
@@ -78,6 +82,11 @@ def _tool_detail(name: str, result: dict[str, Any]) -> str:
     if name == "get_calendar":
         count = sum(len(d["entries"]) + len(d["due_on_canvas"]) for d in result["days"])
         return f"{count} thing{'' if count == 1 else 's'} in {len(result['days'])} days"
+    if name == "web_search":
+        links = [page["link"] for page in result["pages"] + result["other_results"]]
+        return ", ".join(dict.fromkeys(_site(link) for link in links))
+    if name == "read_web_page":
+        return _site(result["link"])
     if name == "update_calendar":
         what, entries = next(iter(result.items()))
         entries = entries if isinstance(entries, list) else [entries]
@@ -91,6 +100,11 @@ def _tool_detail(name: str, result: dict[str, Any]) -> str:
     if flags["note"]:
         parts.append(f"note: {flags['note']}")
     return ", ".join(parts)
+
+
+def _site(link: str) -> str:
+    """"https://www.nasa.gov/moon" -> "nasa.gov"."""
+    return re.sub(r"^\w+://(www\.)?", "", link).split("/")[0]
 
 
 def duration(seconds: float) -> str:
