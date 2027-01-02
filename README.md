@@ -38,7 +38,8 @@ Change it any time with `/provider`.
 
 - **OpenRouter** runs online and gives better answers. It needs an
   [OpenRouter key](https://openrouter.ai/keys) and some credit, and only asks for them
-  when you choose it.
+  when you choose it. It can also search the web for facts that aren't on Canvas, which
+  costs about 0.7 cents per search.
 - **Llama** runs a model on your own computer with
   [llama.cpp](https://github.com/ggml-org/llama.cpp), for free. Made for Windows for now.
 
@@ -98,5 +99,5 @@ Canvas token, your OpenRouter key if you added one, and your scores.
 Syncing never replaces your flags or notes; it only marks work done once, when Canvas
 first shows it as submitted. `sqlbot.db` is the only file a sync can't rebuild.
 CanvasPanda only reads from Canvas. With OpenRouter, what the bot reads to answer you is
-sent to OpenRouter and the AI model, and so are the newest posts of a class when it
+sent to OpenRouter and the AI model, and web searches to a search service, and so are the newest posts of a class when it
 studies them. With Llama, they stay on your computer.

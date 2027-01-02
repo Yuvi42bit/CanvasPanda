@@ -263,6 +263,15 @@ class ConsoleTest(AppTest):
             ("user", "due?"), ("thought", "Hm."), ("thought", "Let me look."),
             ("tool", "Search: 2 found"), ("reply", "Essay.")])
 
+    def test_web_sites_are_shown_once(self):
+        def note(url):
+            return {"url_citation": {"url": url}}
+
+        self.assertEqual(cli._sites([note("https://www.a.org/1"), note("https://a.org/2"),
+                                     note("http://[bad"), {}, note("https://b.edu")]),
+                         ["a.org", "b.edu"])
+        self.assertEqual(cli._sites(None), [])
+
     def test_stop_ends_the_job_and_the_next_one_runs(self):
         def chat(text, on_tool, on_message):
             if text == "slow":

@@ -49,12 +49,14 @@ def seed(conn):
 
 class ScriptedBrain:
     context_chars = None
+    local = False
 
     def __init__(self, *answers):
-        self.answers, self.seen = list(answers), []
+        self.answers, self.seen, self.tools = list(answers), [], []
 
     def complete(self, messages, tools=None, tool_choice="auto"):
         self.seen.append((list(messages), tool_choice))
+        self.tools.append(tools)
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Exception):
             raise answer
@@ -144,6 +146,23 @@ class AgentTest(unittest.TestCase):
         agent.Agent(brain).chat("loop")
         self.assertEqual(len(brain.seen), agent.MAX_TOOL_ROUNDS + 1)
         self.assertEqual(brain.seen[-1][1], "none")
+
+    def test_web_search_is_only_for_openrouter_and_one_round(self):
+        found = {**call("get_upcoming_work"), "annotations": [
+            {"type": "url_citation", "url_citation": {"url": "https://a.org/x", "content": "long"}}]}
+        brain, heard = ScriptedBrain(found, say("ok")), []
+        bot = agent.Agent(brain)
+        bot.chat("hi", on_message=lambda m: heard.append("annotations" in m))
+        self.assertEqual([agent.WEB_SEARCH in t for t in brain.tools], [True, False])
+        self.assertEqual(heard, [True, False])
+        self.assertNotIn("annotations", json.dumps(bot.history))
+        self.assertIn("Web search:", brain.seen[0][0][0]["content"])
+
+        brain = ScriptedBrain(say("ok"))
+        brain.local = True
+        agent.Agent(brain).chat("hi")
+        self.assertNotIn(agent.WEB_SEARCH, brain.tools[0])
+        self.assertNotIn("Web search:", brain.seen[0][0][0]["content"])
 
 
 if __name__ == "__main__":
